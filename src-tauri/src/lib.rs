@@ -45,7 +45,7 @@ use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_log::{Builder as LogBuilder, RotationStrategy, Target, TargetKind};
 
-use crate::settings::get_settings;
+use crate::settings::{get_settings, AppSettings, LLMPrompt};
 
 // Global atomic to store the file log level filter
 // We use u8 to store the log::LevelFilter as a number
@@ -491,7 +491,43 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
         0.0
     };
 
+    let raw_text = text.clone();
+    if args.post_process {
+        let mut settings = get_settings(app);
+        apply_headless_post_process_overrides(&mut settings, args);
+        text = match tauri::async_runtime::block_on(actions::post_process_transcription(
+            &settings, &raw_text,
+        )) {
+            Some(processed) => processed,
+            None => {
+                eprintln!(
+                    "error: post-processing failed; check the configured provider, model, API credentials, and prompt"
+                );
+                return 1;
+            }
+        };
+    }
+
     if args.json {
+        if args.post_process {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "model": model_id,
+                    "requested_device": requested_device,
+                    "bound_backend": bound_backend,
+                    "audio_secs": audio_secs,
+                    "load_ms": load_ms,
+                    "transcribe_ms": times_ms,
+                    "best_ms": best_ms,
+                    "rtf": rtf,
+                    "text": text,
+                    "raw_text": raw_text,
+                    "post_processed": true,
+                })
+            );
+            return 0;
+        }
         println!(
             "{}",
             serde_json::json!({
@@ -520,6 +556,22 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
         println!("text: {}", text);
     }
     0
+}
+
+fn apply_headless_post_process_overrides(settings: &mut AppSettings, args: &CliArgs) {
+    if !args.custom_word.is_empty() {
+        settings.custom_words.clone_from(&args.custom_word);
+    }
+
+    if let Some(prompt) = &args.post_process_prompt {
+        const CLI_PROMPT_ID: &str = "__cli_post_process_prompt";
+        settings.post_process_prompts.push(LLMPrompt {
+            id: CLI_PROMPT_ID.to_string(),
+            name: "CLI override".to_string(),
+            prompt: prompt.clone(),
+        });
+        settings.post_process_selected_prompt_id = Some(CLI_PROMPT_ID.to_string());
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

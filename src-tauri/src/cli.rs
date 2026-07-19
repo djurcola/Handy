@@ -34,6 +34,30 @@ pub struct CliArgs {
     #[arg(short = 'f', long, value_name = "WAV")]
     pub transcribe_file: Option<PathBuf>,
 
+    /// Post-process --transcribe-file output with the configured provider,
+    /// model, credentials, and selected prompt.
+    #[arg(long, requires = "transcribe_file")]
+    pub post_process: bool,
+
+    /// Override configured custom words for this --transcribe-file invocation.
+    /// May be repeated. Requires --post-process.
+    #[arg(
+        long,
+        value_name = "WORD",
+        action = clap::ArgAction::Append,
+        requires_all = ["transcribe_file", "post_process"]
+    )]
+    pub custom_word: Vec<String>,
+
+    /// Override the selected post-processing prompt for this invocation.
+    /// Supports literal ${output} and ${custom_words} placeholders.
+    #[arg(
+        long,
+        value_name = "PROMPT",
+        requires_all = ["transcribe_file", "post_process"]
+    )]
+    pub post_process_prompt: Option<String>,
+
     /// Model id to load for --transcribe-file (default: the selected model).
     #[arg(long)]
     pub model: Option<String>,
@@ -60,4 +84,55 @@ pub struct CliArgs {
     /// Emit --transcribe-file results as JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CliArgs;
+    use clap::Parser;
+
+    #[test]
+    fn parses_headless_post_process_overrides() {
+        let args = CliArgs::try_parse_from([
+            "handy",
+            "--transcribe-file",
+            "input.wav",
+            "--post-process",
+            "--custom-word",
+            "Handy",
+            "--custom-word",
+            "Tauri",
+            "--post-process-prompt",
+            "Clean ${output} using ${custom_words}",
+        ])
+        .unwrap();
+
+        assert!(args.post_process);
+        assert_eq!(args.custom_word, ["Handy", "Tauri"]);
+        assert_eq!(
+            args.post_process_prompt.as_deref(),
+            Some("Clean ${output} using ${custom_words}")
+        );
+    }
+
+    #[test]
+    fn post_process_requires_transcribe_file() {
+        let error = CliArgs::try_parse_from(["handy", "--post-process"]).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn overrides_require_post_process() {
+        for option in ["--custom-word", "--post-process-prompt"] {
+            let error = CliArgs::try_parse_from([
+                "handy",
+                "--transcribe-file",
+                "input.wav",
+                option,
+                "value",
+            ])
+            .unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+        }
+    }
 }
