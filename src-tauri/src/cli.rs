@@ -1,4 +1,5 @@
 use clap::Parser;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone, Default)]
@@ -31,8 +32,19 @@ pub struct CliArgs {
     /// Transcribe this WAV (16 kHz mono) headlessly and exit. Runs the same
     /// batch transcription path as the app — no mic, no VAD, no download
     /// (the model must already be installed).
-    #[arg(short = 'f', long, value_name = "WAV")]
+    #[arg(short = 'f', long, value_name = "WAV", conflicts_with = "serve")]
     pub transcribe_file: Option<PathBuf>,
+
+    /// Run a long-lived transcription HTTP server on ADDR. Use an explicit
+    /// loopback address such as 127.0.0.1:8765. Non-loopback binds require
+    /// HANDY_SERVER_TOKEN. HANDY_SERVER_MAX_BODY_MIB sets the upload limit
+    /// (default 100, maximum 1024). The selected model is preloaded and reused.
+    #[arg(
+        long,
+        value_name = "ADDR",
+        conflicts_with_all = ["transcribe_file", "list_devices", "list_models"]
+    )]
+    pub serve: Option<SocketAddr>,
 
     /// Post-process --transcribe-file output with the configured provider,
     /// model, credentials, and selected prompt.
@@ -58,11 +70,11 @@ pub struct CliArgs {
     )]
     pub post_process_prompt: Option<String>,
 
-    /// Model id to load for --transcribe-file (default: the selected model).
+    /// Model id to load for --transcribe-file or --serve (default: the selected model).
     #[arg(long)]
     pub model: Option<String>,
 
-    /// Hard-select the compute device for --transcribe-file by its registry
+    /// Hard-select the compute device for --transcribe-file or --serve by its registry
     /// index (see --list-devices). Omit to use the persisted accelerator
     /// setting. transcribe-cpp (whisper-family) models only.
     #[arg(long, value_name = "N")]
@@ -133,6 +145,33 @@ mod tests {
             ])
             .unwrap_err();
             assert_eq!(error.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn parses_server_address() {
+        let args = CliArgs::try_parse_from(["handy", "--serve", "127.0.0.1:8765"]).unwrap();
+        assert_eq!(args.serve.unwrap().to_string(), "127.0.0.1:8765");
+    }
+
+    #[test]
+    fn serve_requires_an_address() {
+        assert_eq!(
+            CliArgs::try_parse_from(["handy", "--serve"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn serve_conflicts_with_one_shot_commands() {
+        for option in ["--transcribe-file", "--list-devices", "--list-models"] {
+            let mut args = vec!["handy", "--serve", "127.0.0.1:8765", option];
+            if option == "--transcribe-file" {
+                args.push("input.wav");
+            }
+            assert_eq!(CliArgs::try_parse_from(args).unwrap_err().exit_code(), 2);
         }
     }
 }

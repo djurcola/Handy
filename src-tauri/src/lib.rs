@@ -13,6 +13,7 @@ mod llm_client;
 mod managers;
 mod overlay;
 pub mod portable;
+mod server;
 mod settings;
 mod shortcut;
 mod signal_handle;
@@ -711,8 +712,10 @@ pub fn run(cli_args: CliArgs) {
 
     // The headless path must run as its own instance (see the single-instance
     // note below), not forward to an already-running app.
-    let headless_mode =
-        cli_args.transcribe_file.is_some() || cli_args.list_devices || cli_args.list_models;
+    let headless_mode = cli_args.transcribe_file.is_some()
+        || cli_args.list_devices
+        || cli_args.list_models
+        || cli_args.serve.is_some();
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
@@ -726,7 +729,7 @@ pub fn run(cli_args: CliArgs) {
                 .clear_targets()
                 .targets([
                     // Console output respects RUST_LOG environment variable. In
-                    // headless mode (--transcribe-file/--list-devices/--list-models)
+                    // headless mode (--transcribe-file/--serve/list commands)
                     // stdout carries only the result (JSON or plain), so send console
                     // logs to stderr instead to keep stdout clean for CI parsing.
                     Target::new(if headless_mode {
@@ -773,7 +776,7 @@ pub fn run(cli_args: CliArgs) {
 
     // Single-instance forwards CLI args to an already-running Handy and exits.
     // That would make the headless path
-    // (--transcribe-file/--list-devices/--list-models) a silent no-op whenever the
+    // (--transcribe-file/--serve/list commands) a silent no-op whenever the
     // app is already open, so skip it in headless mode and run a standalone
     // instance instead.
     if !headless_mode {
@@ -808,8 +811,8 @@ pub fn run(cli_args: CliArgs) {
         .setup(move |app| {
             specta_builder.mount_events(app);
 
-            // Headless one-shot path (`--transcribe-file` / `--list-devices` /
-            // `--list-models`): initialize only what transcription needs — the
+            // Headless path (`--transcribe-file`, `--serve`, or list commands):
+            // initialize only what transcription needs — the
             // store/paths plugins, the model + transcription managers, and the
             // transcribe-cpp backend + accelerator settings — then run on a worker
             // thread and exit. Deliberately skips the window, tray, overlay, audio
@@ -832,16 +835,21 @@ pub fn run(cli_args: CliArgs) {
                 let handle = app_handle.clone();
                 let args = cli_args.clone();
                 std::thread::spawn(move || {
-                    let code = run_headless_transcription(&handle, &args);
+                    let code = if let Some(addr) = args.serve {
+                        server::run(&handle, &args, addr)
+                    } else {
+                        run_headless_transcription(&handle, &args)
+                    };
                     // Drop the loaded engine before teardown: ggml-metal's global
                     // device free asserts (SIGABRT) if a model's Metal resources
                     // are still alive at C++ static-destructor time.
                     if let Some(tm) = handle.try_state::<Arc<TranscriptionManager>>() {
                         let _ = tm.unload_model();
                     }
-                    // process::exit (not app.exit, which exits 0 regardless) so the
-                    // exit code propagates to the shell for CI gating. Flush first
-                    // since process::exit runs no destructors / buffer flushes.
+                    // The HTTP server has already completed graceful shutdown at
+                    // this point. Use process::exit for both server and one-shot
+                    // modes so startup/runtime failures propagate to service
+                    // managers; Tauri's app.exit(code) returns status 0 on Linux.
                     use std::io::Write;
                     let _ = std::io::stdout().flush();
                     let _ = std::io::stderr().flush();
