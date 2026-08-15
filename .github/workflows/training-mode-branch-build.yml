@@ -14,13 +14,16 @@ permissions:
   contents: write
 
 jobs:
-  build-windows-installers:
-    name: Build Windows x64 installers
+  build-windows-exe:
+    name: Build Windows x64 NSIS installer
     uses: ./.github/workflows/build.yml
     with:
       platform: windows-latest
       target: x86_64-pc-windows-msvc
-      build-args: ""
+      # A fork test build has no owner signing credentials. The config override
+      # disables the base signing command and updater artifacts, while NSIS
+      # keeps the output limited to a single Windows installer executable.
+      build-args: --bundles nsis --config .github/ci/tauri-unsigned-windows.json
       asset-prefix: handy-training-mode-windows
       upload-artifacts: true
       sign-binaries: false

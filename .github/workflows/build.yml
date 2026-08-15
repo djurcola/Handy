@@ -854,6 +854,15 @@ jobs:
             }
           }
 
+          # A caller may intentionally request just one Windows installer kind
+          # (for example, a fork test build that needs only an NSIS executable).
+          # Preserve the existing audit for default/all-bundle builds while
+          # avoiding a false failure for a deliberately omitted bundle type.
+          $bundleArgs = "${{ inputs.build-args }}"
+          $buildsNsis = -not $bundleArgs.Contains("--bundles") -or $bundleArgs -match "(?i)(^|[\s,])nsis([\s,]|$)"
+          $buildsMsi = -not $bundleArgs.Contains("--bundles") -or $bundleArgs -match "(?i)(^|[\s,])msi([\s,]|$)"
+
+          if ($buildsNsis) {
           $nsisPackages = Get-ChildItem (Join-Path $bundleBase "nsis") -Filter "*.exe" -ErrorAction SilentlyContinue
           if (-not $nsisPackages) {
             throw "No NSIS packages found under $bundleBase for runtime DLL audit"
@@ -870,8 +879,10 @@ jobs:
             Assert-PackageContents -Root $installDir -Label "Installed NSIS"
             Remove-Item -Recurse -Force $installDir
           }
+          }
 
           # Administrative install extracts the MSI payload without elevation.
+          if ($buildsMsi) {
           $msiPackages = Get-ChildItem (Join-Path $bundleBase "msi") -Filter "*.msi" -ErrorAction SilentlyContinue
           if (-not $msiPackages) {
             throw "No MSI packages found under $bundleBase for runtime DLL audit"
@@ -891,6 +902,7 @@ jobs:
             }
             Assert-PackageContents -Root $installDir -Label "Installed MSI"
             Remove-Item -Recurse -Force $installDir
+          }
           }
 
       - name: Upload artifacts (Windows)
