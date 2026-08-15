@@ -9,7 +9,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # The existing reusable build workflow declares this scope even when it only
+  # uploads test artifacts; the caller cannot grant it a narrower scope.
+  contents: write
 
 jobs:
   build-linux-appimage:
