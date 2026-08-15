@@ -1,0 +1,25 @@
+name: Training Mode branch Linux build
+
+on:
+  push:
+    branches:
+      - agent/handy-training-mode
+    paths:
+      - .github/workflows/training-mode-branch-build.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-appimage:
+    name: Build Linux x64 AppImage
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: ubuntu-24.04
+      target: x86_64-unknown-linux-gnu
+      build-args: --bundles appimage
+      asset-prefix: handy-training-mode
+      upload-artifacts: true
+      sign-binaries: false
+      ref: ${{ github.sha }}
