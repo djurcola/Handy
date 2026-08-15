@@ -1221,7 +1221,7 @@ export type TrainingExportSummary = { output_path: string; exported_count: numbe
  * The complete provenance the non-activating review card needs. Keep this
  * deliberately narrow: it exposes no processed or corrected text.
  */
-export type TrainingReviewPayload = { history_entry_id: number; transcription_text: string; training_review_duration_seconds: number }
+export type TrainingReviewPayload = { history_entry_id: number; file_name: string; transcription_text: string; training_review_duration_seconds: number }
 export type TrainingReviewStatus = "not_requested" | "pending" | "timeout_assumed_correct" | "explicitly_correct" | "corrected" | "excluded"
 export type TrainingStorageSummary = { candidate_count: number;
 /**

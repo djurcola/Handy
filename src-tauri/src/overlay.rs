@@ -55,13 +55,14 @@ const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
 // Review text is intentionally given a generous fixed surface; the card itself
 // scrolls so direct model output is never silently truncated.
 const OVERLAY_REVIEW_WIDTH: f64 = 480.0;
-const OVERLAY_REVIEW_HEIGHT: f64 = 300.0;
+const OVERLAY_REVIEW_HEIGHT: f64 = 360.0;
 
 /// The complete provenance the non-activating review card needs. Keep this
 /// deliberately narrow: it exposes no processed or corrected text.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct TrainingReviewPayload {
     pub history_entry_id: i64,
+    pub file_name: String,
     pub transcription_text: String,
     pub training_review_duration_seconds: u64,
 }
@@ -778,6 +779,11 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_overlay_dimensions_fit_audio_player_and_actions() {
+        assert_eq!(overlay_dimensions("review"), (480.0, 360.0));
+    }
 
     #[test]
     fn monitor_hit_test_uses_half_open_physical_bounds() {

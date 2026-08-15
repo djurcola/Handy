@@ -714,7 +714,8 @@
     "review": {
       "modelOutput": "Model output before cleanup",
       "expiresIn": "Expires in {{seconds}}s",
-      "adjust": "Adjust"
+      "adjust": "Adjust",
+      "confirmCorrect": "Confirm correct"
     }
   },
   "secureInput": {

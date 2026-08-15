@@ -837,6 +837,7 @@ impl ShortcutAction for TranscribeAction {
                                 let review_payload = review_entry.map(|entry| {
                                     crate::overlay::TrainingReviewPayload {
                                         history_entry_id: entry.id,
+                                        file_name: entry.file_name,
                                         transcription_text: entry.transcription_text,
                                         training_review_duration_seconds,
                                     }

@@ -157,8 +157,16 @@
   font-size: 14px;
   line-height: 1.45;
 }
-.review-adjust {
-  align-self: flex-end;
+.review-player {
+  width: 100%;
+}
+.review-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.review-adjust,
+.review-confirm {
   border: 0;
   border-radius: 8px;
   padding: 6px 12px;
@@ -168,8 +176,16 @@
   font: inherit;
   font-size: 13px;
 }
-.review-adjust:hover {
+.review-adjust:hover,
+.review-confirm:hover {
   background: color-mix(in srgb, var(--s-accent) 20%, transparent);
+}
+.review-confirm {
+  color: var(--color-background);
+  background: var(--s-accent);
+}
+.review-confirm:hover {
+  background: color-mix(in srgb, var(--s-accent) 84%, var(--color-text));
 }
 
 /* Compact pill: fade the whole container in/out (the pill itself never pops or

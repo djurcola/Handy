@@ -1,5 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { readFile } from "@tauri-apps/plugin-fs";
 import React, {
   useCallback,
   useEffect,
@@ -18,7 +20,10 @@ import type {
   TrainingReviewPayload,
 } from "@/bindings";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
+import { useOsType } from "@/hooks/useOsType";
 import { getLanguageDirection } from "@/lib/utils/rtl";
+import { AudioPlayer } from "@/components/ui/AudioPlayer";
+import { explicitlyConfirmReview } from "./trainingReview";
 
 type OverlayState =
   | "recording"
@@ -67,9 +72,11 @@ const RecordingOverlay: React.FC = () => {
   const capRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
   const reviewTimeoutRequestedRef = useRef(false);
+  const reviewActionRequestedRef = useRef(false);
   const reviewEntryIdRef = useRef<number | null>(null);
   const overlayStateGenerationRef = useRef(0);
   const direction = getLanguageDirection(i18n.language);
+  const osType = useOsType();
 
   useEffect(() => {
     const setupEventListeners = async () => {
@@ -121,6 +128,7 @@ const RecordingOverlay: React.FC = () => {
         const payload: TrainingReviewPayload = event.payload;
         ++overlayStateGenerationRef.current;
         reviewTimeoutRequestedRef.current = false;
+        reviewActionRequestedRef.current = false;
         reviewEntryIdRef.current = payload.history_entry_id;
         setReview(payload);
         setReviewSecondsRemaining(payload.training_review_duration_seconds);
@@ -188,7 +196,8 @@ const RecordingOverlay: React.FC = () => {
   }, []);
 
   const requestCorrection = useCallback(async () => {
-    if (!review) return;
+    if (!review || reviewActionRequestedRef.current) return;
+    reviewActionRequestedRef.current = true;
     setReviewPaused(true);
     try {
       const result = await commands.requestTrainingCorrection(review.history_entry_id);
@@ -197,9 +206,45 @@ const RecordingOverlay: React.FC = () => {
     } catch (error) {
       console.error("Failed to open training correction:", error);
       // Keep the card and its pending provenance visible; do not infer a status.
+      reviewActionRequestedRef.current = false;
       setReviewPaused(false);
     }
   }, [dismissReview, review]);
+
+  const confirmReview = useCallback(async () => {
+    if (!review || reviewActionRequestedRef.current) return;
+    reviewActionRequestedRef.current = true;
+    setReviewPaused(true);
+    try {
+      await explicitlyConfirmReview(
+        review.history_entry_id,
+        commands.explicitlyConfirmTrainingCandidate,
+      );
+      dismissReview(review.history_entry_id);
+    } catch (error) {
+      console.error("Failed to confirm training review:", error);
+      // Keep the card and its pending provenance visible; do not infer a status.
+      reviewActionRequestedRef.current = false;
+      setReviewPaused(false);
+    }
+  }, [dismissReview, review]);
+
+  const getReviewAudioUrl = useCallback(async () => {
+    if (!review) return null;
+    try {
+      const result = await commands.getAudioFilePath(review.file_name);
+      if (result.status !== "ok") return null;
+      if (osType === "linux") {
+        const fileData = await readFile(result.data);
+        const blob = new Blob([fileData], { type: "audio/wav" });
+        return URL.createObjectURL(blob);
+      }
+      return convertFileSrc(result.data, "asset");
+    } catch (error) {
+      console.error("Failed to get training review audio:", error);
+      return null;
+    }
+  }, [osType, review]);
 
   useEffect(() => {
     if (!review || !isVisible || state !== "review" || reviewPaused) return;
@@ -214,6 +259,7 @@ const RecordingOverlay: React.FC = () => {
       !review ||
       reviewSecondsRemaining > 0 ||
       reviewPaused ||
+      reviewActionRequestedRef.current ||
       reviewTimeoutRequestedRef.current
     ) {
       return;
@@ -338,9 +384,15 @@ const RecordingOverlay: React.FC = () => {
             </span>
           </div>
           <div className="review-text">{review.transcription_text}</div>
-          <button className="review-adjust" onClick={() => void requestCorrection()}>
-            {t("overlay.review.adjust")}
-          </button>
+          <AudioPlayer onLoadRequest={getReviewAudioUrl} className="review-player" />
+          <div className="review-actions">
+            <button className="review-adjust" onClick={() => void requestCorrection()}>
+              {t("overlay.review.adjust")}
+            </button>
+            <button className="review-confirm" onClick={() => void confirmReview()}>
+              {t("overlay.review.confirmCorrect")}
+            </button>
+          </div>
         </section>
       </div>
     );
