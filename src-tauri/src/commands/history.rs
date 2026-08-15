@@ -1,10 +1,14 @@
 use crate::actions::process_transcription_output;
 use crate::managers::{
-    history::{HistoryManager, PaginatedHistory},
+    history::{
+        CorrectionRequestPayload, HistoryEntry, HistoryFilter, HistoryManager, PaginatedHistory,
+        TrainingExportSummary, TrainingReviewStatus, TrainingStorageSummary,
+    },
     transcription::TranscriptionManager,
 };
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
+use tauri_specta::Event;
 
 #[tauri::command]
 #[specta::specta]
@@ -13,11 +17,49 @@ pub async fn get_history_entries(
     history_manager: State<'_, Arc<HistoryManager>>,
     cursor: Option<i64>,
     limit: Option<usize>,
+    filter: HistoryFilter,
 ) -> Result<PaginatedHistory, String> {
     history_manager
-        .get_history_entries(cursor, limit)
+        .get_history_entries(cursor, limit, filter)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_training_storage_summary(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+) -> Result<TrainingStorageSummary, String> {
+    history_manager
+        .training_storage_summary()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_training_dataset(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    include_timeout_assumed_correct: bool,
+) -> Result<TrainingExportSummary, String> {
+    history_manager
+        .export_training_dataset(include_timeout_assumed_correct)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_history_entry(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+) -> Result<HistoryEntry, String> {
+    history_manager
+        .get_entry_by_id(id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("History entry {} not found", id))
 }
 
 #[tauri::command]
@@ -103,6 +145,88 @@ pub async fn retry_history_entry_transcription(
             processed.post_process_prompt,
         )
         .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Deliberate review intent is the only overlay action allowed to focus Handy.
+/// It validates the pending candidate before showing the existing main window.
+#[tauri::command]
+#[specta::specta]
+pub async fn request_training_correction(
+    app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+) -> Result<(), String> {
+    let entry = history_manager
+        .get_entry_by_id(id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("History entry {} not found", id))?;
+    if !entry.training_candidate || entry.review_status != TrainingReviewStatus::Pending {
+        return Err("Training candidate is no longer pending review".to_string());
+    }
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window is unavailable".to_string())?;
+    window.show().map_err(|e| e.to_string())?;
+    window.unminimize().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
+    CorrectionRequestPayload {
+        history_entry_id: id,
+    }
+    .emit(&app)
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn save_training_correction(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    corrected_verbatim: String,
+) -> Result<HistoryEntry, String> {
+    history_manager
+        .save_training_correction(id, corrected_verbatim)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn explicitly_confirm_training_candidate(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+) -> Result<HistoryEntry, String> {
+    history_manager
+        .explicitly_confirm_training_candidate(id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn exclude_training_candidate(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+) -> Result<HistoryEntry, String> {
+    history_manager
+        .exclude_training_candidate(id)
+        .map_err(|e| e.to_string())
+}
+
+/// Persist timeout provenance only if this is still the pending candidate the
+/// review card was created for. A stale card receives the current entry without
+/// altering its later review status.
+#[tauri::command]
+#[specta::specta]
+pub async fn mark_training_review_timeout(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+) -> Result<HistoryEntry, String> {
+    history_manager
+        .mark_training_review_timeout(id)
         .map_err(|e| e.to_string())
 }
 

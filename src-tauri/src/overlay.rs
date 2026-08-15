@@ -1,6 +1,8 @@
 use crate::input;
 use crate::settings;
 use crate::settings::{OverlayPosition, OverlayStyle};
+use serde::{Deserialize, Serialize};
+use specta::Type;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
@@ -50,16 +52,34 @@ const OVERLAY_HEIGHT: f64 = 46.0;
 const OVERLAY_STREAM_WIDTH: f64 = 400.0;
 const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
 
+// Review text is intentionally given a generous fixed surface; the card itself
+// scrolls so direct model output is never silently truncated.
+const OVERLAY_REVIEW_WIDTH: f64 = 480.0;
+const OVERLAY_REVIEW_HEIGHT: f64 = 300.0;
+
+/// The complete provenance the non-activating review card needs. Keep this
+/// deliberately narrow: it exposes no processed or corrected text.
+#[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct TrainingReviewPayload {
+    pub history_entry_id: i64,
+    pub transcription_text: String,
+    pub training_review_duration_seconds: u64,
+}
+
 /// Overlay window size (logical) for a given UI state.
 fn overlay_dimensions(state: &str) -> (f64, f64) {
-    if state == "streaming" {
-        (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
-    } else {
-        (OVERLAY_WIDTH, OVERLAY_HEIGHT)
+    match state {
+        "streaming" => (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT),
+        "review" => (OVERLAY_REVIEW_WIDTH, OVERLAY_REVIEW_HEIGHT),
+        _ => (OVERLAY_WIDTH, OVERLAY_HEIGHT),
     }
 }
 
 static LAST_MIC_LEVEL_EMIT: AtomicU64 = AtomicU64::new(0);
+// Every show/hide changes this token. A delayed native hide only acts if no
+// newer state has been shown, preventing a recording fade-out from hiding a
+// subsequent review card.
+static OVERLAY_VISIBILITY_GENERATION: AtomicU64 = AtomicU64::new(0);
 const EMIT_THROTTLE_MS: u64 = 33; // ~30 FPS
 
 #[cfg(target_os = "macos")]
@@ -479,6 +499,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 }
 
 fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+    OVERLAY_VISIBILITY_GENERATION.fetch_add(1, Ordering::SeqCst);
     // Whether the overlay shows at all is governed by overlay_style; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
     // so the common overlay-disabled case never pays for a main-thread hop.
@@ -619,6 +640,18 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");
 }
 
+/// Shows a Training Mode review notification regardless of the user's normal
+/// recording-overlay preference. The window retains its native non-activating
+/// configuration on every platform.
+pub fn show_training_review_overlay(app_handle: &AppHandle, payload: TrainingReviewPayload) {
+    OVERLAY_VISIBILITY_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        show_overlay_state_on_main(&handle, "review");
+        let _ = handle.emit_to("recording_overlay", "training-review-payload", payload);
+    });
+}
+
 /// Updates the overlay window position based on current settings
 pub fn update_overlay_position(app_handle: &AppHandle) {
     // Positioning queries monitors/cursor (GDK/Xlib on Linux) and moves the
@@ -671,13 +704,16 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
-        // Emit event to trigger fade-out animation
+        // Emit event to trigger fade-out animation.
+        let generation = OVERLAY_VISIBILITY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = overlay_window.emit("hide-overlay", ());
-        // Hide the window after a short delay to allow animation to complete
+        // Hide after the animation only when no newer state was shown.
         let window_clone = overlay_window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = window_clone.hide();
+            if OVERLAY_VISIBILITY_GENERATION.load(Ordering::SeqCst) == generation {
+                let _ = window_clone.hide();
+            }
         });
     }
 }

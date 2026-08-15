@@ -1,5 +1,12 @@
 import { listen } from "@tauri-apps/api/event";
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
@@ -8,11 +15,17 @@ import type {
   StreamPhaseEvent,
   StreamTextEvent,
   StreamWorkKind,
+  TrainingReviewPayload,
 } from "@/bindings";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 
-type OverlayState = "recording" | "streaming" | "transcribing" | "processing";
+type OverlayState =
+  | "recording"
+  | "streaming"
+  | "transcribing"
+  | "processing"
+  | "review";
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
@@ -43,6 +56,9 @@ const RecordingOverlay: React.FC = () => {
   // True once live text overflows the cap. A top overlay fades its top edge only
   // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
+  const [review, setReview] = useState<TrainingReviewPayload | null>(null);
+  const [reviewSecondsRemaining, setReviewSecondsRemaining] = useState(0);
+  const [reviewPaused, setReviewPaused] = useState(false);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -50,11 +66,15 @@ const RecordingOverlay: React.FC = () => {
   // until they scroll back down.
   const capRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
+  const reviewTimeoutRequestedRef = useRef(false);
+  const reviewEntryIdRef = useRef<number | null>(null);
+  const overlayStateGenerationRef = useRef(0);
   const direction = getLanguageDirection(i18n.language);
 
   useEffect(() => {
     const setupEventListeners = async () => {
       const unlistenShow = await listen("show-overlay", async (event) => {
+        const generation = ++overlayStateGenerationRef.current;
         const overlayState = event.payload as OverlayState;
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
@@ -79,6 +99,9 @@ const RecordingOverlay: React.FC = () => {
         } catch {
           // Keep the previous/default placement if settings can't be read.
         }
+        // Settings I/O above is asynchronous. Do not let an older recording
+        // event overwrite a review card that arrived while it was pending.
+        if (generation !== overlayStateGenerationRef.current) return;
         setState(overlayState);
         if (overlayState === "streaming") {
           setPhase("listening");
@@ -92,6 +115,18 @@ const RecordingOverlay: React.FC = () => {
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
         setCaptureReady(false);
+      });
+
+      const unlistenReview = await events.trainingReviewPayload.listen((event) => {
+        const payload: TrainingReviewPayload = event.payload;
+        ++overlayStateGenerationRef.current;
+        reviewTimeoutRequestedRef.current = false;
+        reviewEntryIdRef.current = payload.history_entry_id;
+        setReview(payload);
+        setReviewSecondsRemaining(payload.training_review_duration_seconds);
+        setReviewPaused(false);
+        setState("review");
+        setIsVisible(true);
       });
 
       const unlistenReady = await listen("recording-ready", () => {
@@ -124,6 +159,7 @@ const RecordingOverlay: React.FC = () => {
       return () => {
         unlistenShow();
         unlistenHide();
+        unlistenReview();
         unlistenReady();
         unlistenLevel();
         unlistenStream();
@@ -133,6 +169,62 @@ const RecordingOverlay: React.FC = () => {
 
     setupEventListeners();
   }, []);
+
+  const dismissReview = useCallback((expectedEntryId?: number) => {
+    if (
+      expectedEntryId !== undefined &&
+      reviewEntryIdRef.current !== expectedEntryId
+    ) {
+      return;
+    }
+    reviewTimeoutRequestedRef.current = true;
+    reviewEntryIdRef.current = null;
+    setReviewPaused(true);
+    setReview(null);
+    setIsVisible(false);
+    // This is the same non-focusable overlay webview; hiding it locally avoids
+    // introducing an activating window or a second backend action for Adjust.
+    void getCurrentWebviewWindow().hide().catch(() => {});
+  }, []);
+
+  const requestCorrection = useCallback(async () => {
+    if (!review) return;
+    setReviewPaused(true);
+    try {
+      const result = await commands.requestTrainingCorrection(review.history_entry_id);
+      if (result.status !== "ok") throw new Error(String(result.error));
+      dismissReview(review.history_entry_id);
+    } catch (error) {
+      console.error("Failed to open training correction:", error);
+      // Keep the card and its pending provenance visible; do not infer a status.
+      setReviewPaused(false);
+    }
+  }, [dismissReview, review]);
+
+  useEffect(() => {
+    if (!review || !isVisible || state !== "review" || reviewPaused) return;
+    const id = window.setInterval(() => {
+      setReviewSecondsRemaining((seconds) => Math.max(0, seconds - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [review, isVisible, state, reviewPaused]);
+
+  useEffect(() => {
+    if (
+      !review ||
+      reviewSecondsRemaining > 0 ||
+      reviewPaused ||
+      reviewTimeoutRequestedRef.current
+    ) {
+      return;
+    }
+    reviewTimeoutRequestedRef.current = true;
+    // A command failure intentionally leaves the entry pending. The UI still
+    // closes: it must never retry or infer a status locally.
+    void commands
+      .markTrainingReviewTimeout(review.history_entry_id)
+      .finally(() => dismissReview(review.history_entry_id));
+  }, [dismissReview, review, reviewSecondsRemaining, reviewPaused]);
 
   // Elapsed capture timer starts only once microphone samples are flowing.
   useEffect(() => {
@@ -226,6 +318,33 @@ const RecordingOverlay: React.FC = () => {
       <div className="sbase-r">{showCancel && cancelBtn}</div>
     </div>
   );
+
+  // ---- Training review: non-activating, short-lived direct-model provenance ----
+  if (state === "review" && review) {
+    return (
+      <div dir={direction} className={`ov-stage ${position} review-stage`}>
+        <section
+          className="review-card"
+          onPointerEnter={() => setReviewPaused(true)}
+          onPointerLeave={() => setReviewPaused(false)}
+          onPointerDown={() => setReviewPaused(true)}
+        >
+          <div className="review-heading">
+            <span>{t("overlay.review.modelOutput")}</span>
+            <span className="review-countdown">
+              {t("overlay.review.expiresIn", {
+                seconds: reviewSecondsRemaining,
+              })}
+            </span>
+          </div>
+          <div className="review-text">{review.transcription_text}</div>
+          <button className="review-adjust" onClick={() => void requestCorrection()}>
+            {t("overlay.review.adjust")}
+          </button>
+        </section>
+      </div>
+    );
+  }
 
   // ---- Live overlay: a pill that sculpts open into a panel ----
   if (state === "streaming") {

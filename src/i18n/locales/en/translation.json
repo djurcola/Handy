@@ -256,6 +256,15 @@
         "history": "History",
         "experimental": "Experimental"
       },
+      "trainingMode": {
+        "label": "Training Mode",
+        "description": "Keep eligible interactive recordings for future transcript review.",
+        "reviewDuration": {
+          "title": "Review Duration",
+          "description": "How long a future review notification remains visible (1–30 seconds).",
+          "seconds": "seconds"
+        }
+      },
       "experimentalToggle": {
         "label": "Experimental Features",
         "description": "Enable experimental features that are still in development."
@@ -449,7 +458,37 @@
       "retranscribe": "Re-transcribe",
       "retranscribeError": "Failed to re-transcribe. Please try again.",
       "transcribing": "Transcribing...",
-      "transcriptionFailed": "Transcription failed. You can re-transcribe using the retry icon."
+      "transcriptionFailed": "Transcription failed. You can re-transcribe using the retry icon.",
+      "review": "Review/Adjust training correction",
+      "correctionTitle": "Review training correction",
+      "correctionDescription": "Enter the text as it was spoken. Saving changes only this training record; the delivered dictation is not changed.",
+      "modelOutput": "Original model output (immutable)",
+      "correctionLabel": "What was spoken",
+      "saveCorrection": "Save correction",
+      "confirmCorrect": "Confirm model output",
+      "exclude": "Exclude",
+      "cancel": "Cancel",
+      "correctionSaveError": "Could not save the training correction. Please try again.",
+      "correctionUnavailable": "This training candidate is no longer available for review.",
+      "filter": {
+        "all": "All",
+        "pending": "Review needed",
+        "reviewed": "Reviewed"
+      },
+      "status": {
+        "pending": "Review needed",
+        "timeout_assumed_correct": "Timeout assumed correct",
+        "explicitly_correct": "Confirmed correct",
+        "corrected": "Corrected",
+        "excluded": "Excluded",
+        "not_requested": "Not requested"
+      },
+      "trainingStatusSummary": "Reviewed {{reviewed}} · Assumed correct {{assumedCorrect}} · Corrected {{corrected}} · Excluded {{excluded}} · Pending {{pending}}",
+      "trainingSummary": "Training: {{count}} candidates · {{duration}} s · {{bytes}} bytes · {{unavailable}} unavailable",
+      "includeTimeout": "Include timeout-assumed-correct samples",
+      "export": "Export local dataset",
+      "exportSuccess": "Exported {{count}} training samples locally to {{path}}.",
+      "exportError": "Could not export the local training dataset."
     },
     "debug": {
       "title": "Debug",
@@ -671,7 +710,12 @@
   },
   "overlay": {
     "transcribing": "Transcribing...",
-    "processing": "Processing..."
+    "processing": "Processing...",
+    "review": {
+      "modelOutput": "Model output before cleanup",
+      "expiresIn": "Expires in {{seconds}}s",
+      "adjust": "Adjust"
+    }
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} may be blocking 1 shortcut",

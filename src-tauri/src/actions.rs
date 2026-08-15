@@ -793,18 +793,38 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
-                            // Save to history if WAV was saved
-                            if wav_saved {
-                                if let Err(err) = hm.save_entry(
+                            // This shortcut action is the only initial interactive
+                            // producer. A candidate requires verified audio and direct,
+                            // non-blank model output; post-processing never affects it.
+                            let training_candidate = get_settings(&ah).training_mode_enabled
+                                && !transcription.trim().is_empty();
+
+                            // A review can only be scheduled for the specific,
+                            // successfully persisted candidate. Persistence failure
+                            // deliberately leaves the dictation path unchanged.
+                            let review_entry = if wav_saved {
+                                match hm.save_entry(
                                     file_name,
                                     transcription,
                                     post_process,
                                     processed.post_processed_text.clone(),
                                     processed.post_process_prompt.clone(),
+                                    training_candidate,
+                                    Some("shortcut".to_string()),
+                                    tm.get_current_model(),
                                 ) {
-                                    error!("Failed to save history entry: {}", err);
+                                    Ok(entry) if entry.training_candidate => Some(entry),
+                                    Ok(_) => None,
+                                    Err(err) => {
+                                        error!("Failed to save history entry: {}", err);
+                                        None
+                                    }
                                 }
-                            }
+                            } else {
+                                None
+                            };
+                            let training_review_duration_seconds =
+                                get_settings(&ah).training_review_duration_seconds;
 
                             if processed.final_text.is_empty() {
                                 utils::hide_recording_overlay(&ah);
@@ -814,6 +834,13 @@ impl ShortcutAction for TranscribeAction {
                                 let paste_time = Instant::now();
                                 let final_text = processed.final_text;
                                 let rm_for_paste = Arc::clone(&rm);
+                                let review_payload = review_entry.map(|entry| {
+                                    crate::overlay::TrainingReviewPayload {
+                                        history_entry_id: entry.id,
+                                        transcription_text: entry.transcription_text,
+                                        training_review_duration_seconds,
+                                    }
+                                });
                                 ah.run_on_main_thread(move || {
                                     if rm_for_paste.was_cancelled_since(cancel_generation) {
                                         debug!("Transcription operation cancelled before paste");
@@ -832,7 +859,16 @@ impl ShortcutAction for TranscribeAction {
                                             let _ = ah_clone.emit("paste-error", ());
                                         }
                                     }
-                                    utils::hide_recording_overlay(&ah_clone);
+                                    // Review is scheduled strictly after the existing
+                                    // paste attempt has returned, including failures.
+                                    // It never participates in, retries, or delays paste.
+                                    if let Some(payload) = review_payload {
+                                        crate::overlay::show_training_review_overlay(
+                                            &ah_clone, payload,
+                                        );
+                                    } else {
+                                        utils::hide_recording_overlay(&ah_clone);
+                                    }
                                     change_tray_icon(&ah_clone, TrayIconState::Idle);
                                 })
                                 .unwrap_or_else(|e| {
@@ -862,6 +898,9 @@ impl ShortcutAction for TranscribeAction {
                                     file_name,
                                     String::new(),
                                     post_process,
+                                    None,
+                                    None,
+                                    false,
                                     None,
                                     None,
                                 ) {

@@ -397,6 +397,12 @@ mod tests {
             post_processed_text: post_processed.map(|text| text.to_string()),
             post_process_prompt: None,
             post_process_requested: false,
+            training_candidate: false,
+            review_status: crate::managers::history::TrainingReviewStatus::NotRequested,
+            corrected_verbatim: None,
+            reviewed_at: None,
+            source_classification: None,
+            transcription_model_id: None,
         }
     }
 

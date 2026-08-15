@@ -115,6 +115,63 @@
   align-items: flex-start; /* top placement: flush to the top edge */
 }
 
+/* Training review notification. Its fixed native surface is intentionally much
+   larger than the recording pill; model output remains scrollable rather than
+   being clipped or ellipsized. */
+.review-card {
+  width: min(456px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  box-sizing: border-box;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--s-border);
+  border-radius: 16px;
+  background: var(--s-surface);
+  color: var(--color-text);
+  animation: scard-pop 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.review-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.review-countdown {
+  flex: none;
+  color: var(--s-muted);
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+.review-text {
+  min-height: 58px;
+  max-height: 178px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--s-hair);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.review-adjust {
+  align-self: flex-end;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 12px;
+  color: var(--color-text);
+  background: var(--s-accent-soft);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+.review-adjust:hover {
+  background: color-mix(in srgb, var(--s-accent) 20%, transparent);
+}
+
 /* Compact pill: fade the whole container in/out (the pill itself never pops or
    morphs). */
 .ov-fade {

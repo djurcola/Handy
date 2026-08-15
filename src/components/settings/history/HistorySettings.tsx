@@ -1,19 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { readFile } from "@tauri-apps/plugin-fs";
-import { Check, Copy, FolderOpen, RotateCcw, Star, Trash2 } from "lucide-react";
+import { Check, Copy, Download, FolderOpen, Pencil, RotateCcw, Star, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
   commands,
   events,
   type HistoryEntry,
+  type HistoryFilter,
   type HistoryUpdatePayload,
+  type TrainingStorageSummary,
 } from "@/bindings";
 import { useOsType } from "@/hooks/useOsType";
 import { formatDateTime } from "@/utils/dateFormat";
 import { AudioPlayer, AudioPlayerGroup } from "../../ui/AudioPlayer";
 import { Button } from "../../ui/Button";
+import { Dialog } from "../../ui/Dialog";
 
 const IconButton: React.FC<{
   onClick: () => void;
@@ -59,20 +62,38 @@ const OpenRecordingsButton: React.FC<OpenRecordingsButtonProps> = ({
   </Button>
 );
 
-export const HistorySettings: React.FC = () => {
+interface HistorySettingsProps {
+  correctionEntryId?: number | null;
+  onCorrectionHandled?: () => void;
+}
+
+export const HistorySettings: React.FC<HistorySettingsProps> = ({
+  correctionEntryId = null,
+  onCorrectionHandled = () => {},
+}) => {
   const { t } = useTranslation();
   const osType = useOsType();
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(true);
+  const [filter, setFilter] = useState<HistoryFilter>("all");
+  const [storageSummary, setStorageSummary] = useState<TrainingStorageSummary | null>(null);
+  const [includeTimeout, setIncludeTimeout] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const entriesRef = useRef<HistoryEntry[]>([]);
   const loadingRef = useRef(false);
+  const [correctionEntry, setCorrectionEntry] = useState<HistoryEntry | null>(null);
 
   // Keep ref in sync for use in IntersectionObserver callback
   useEffect(() => {
     entriesRef.current = entries;
   }, [entries]);
+
+  const loadStorageSummary = useCallback(async () => {
+    const result = await commands.getTrainingStorageSummary();
+    if (result.status === "ok") setStorageSummary(result.data);
+  }, []);
 
   const loadPage = useCallback(async (cursor?: number) => {
     const isFirstPage = cursor === undefined;
@@ -85,6 +106,7 @@ export const HistorySettings: React.FC = () => {
       const result = await commands.getHistoryEntries(
         cursor ?? null,
         PAGE_SIZE,
+        filter,
       );
       if (result.status === "ok") {
         const { entries: newEntries, has_more } = result.data;
@@ -99,12 +121,41 @@ export const HistorySettings: React.FC = () => {
       setLoading(false);
       loadingRef.current = false;
     }
-  }, []);
+  }, [filter]);
 
   // Initial load
   useEffect(() => {
     loadPage();
-  }, [loadPage]);
+    void loadStorageSummary();
+  }, [loadPage, loadStorageSummary]);
+
+  useEffect(() => {
+    if (correctionEntryId === null) return;
+    let cancelled = false;
+    void commands
+      .getHistoryEntry(correctionEntryId)
+      .then((result) => {
+        if (cancelled) return;
+        if (
+          result.status === "ok" &&
+          result.data.training_candidate &&
+          result.data.review_status === "pending"
+        ) {
+          setCorrectionEntry(result.data);
+        } else {
+          toast.error(t("settings.history.correctionUnavailable"));
+          onCorrectionHandled();
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        toast.error(t("settings.history.correctionUnavailable"));
+        onCorrectionHandled();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [correctionEntryId, onCorrectionHandled, t]);
 
   // Infinite scroll via IntersectionObserver
   useEffect(() => {
@@ -134,12 +185,20 @@ export const HistorySettings: React.FC = () => {
   useEffect(() => {
     const unlisten = events.historyUpdatePayload.listen((event) => {
       const payload: HistoryUpdatePayload = event.payload;
+      const matchesFilter = (entry: HistoryEntry) =>
+        filter === "all" ||
+        (filter === "pending" && entry.training_candidate && entry.review_status === "pending") ||
+        (filter === "reviewed" && entry.training_candidate && ["corrected", "explicitly_correct"].includes(entry.review_status));
       if (payload.action === "added") {
-        setEntries((prev) => [payload.entry, ...prev]);
+        if (matchesFilter(payload.entry)) {
+          setEntries((prev) => [payload.entry, ...prev]);
+        }
+        void loadStorageSummary();
       } else if (payload.action === "updated") {
-        setEntries((prev) =>
-          prev.map((e) => (e.id === payload.entry.id ? payload.entry : e)),
-        );
+        setEntries((prev) => matchesFilter(payload.entry)
+          ? prev.map((entry) => (entry.id === payload.entry.id ? payload.entry : entry))
+          : prev.filter((entry) => entry.id !== payload.entry.id));
+        void loadStorageSummary();
       }
       // "deleted" and "toggled" are handled by optimistic updates only,
       // so we intentionally ignore them here to avoid double-mutation.
@@ -148,7 +207,7 @@ export const HistorySettings: React.FC = () => {
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, []);
+  }, [filter, loadStorageSummary]);
 
   const toggleSaved = async (id: number) => {
     // Optimistic update
@@ -223,6 +282,31 @@ export const HistorySettings: React.FC = () => {
     }
   };
 
+  const exportDataset = async () => {
+    setExporting(true);
+    try {
+      const result = await commands.exportTrainingDataset(includeTimeout);
+      if (result.status !== "ok") throw new Error(String(result.error));
+      toast.success(t("settings.history.exportSuccess", {
+        count: result.data.exported_count,
+        path: result.data.output_path,
+      }));
+    } catch {
+      toast.error(t("settings.history.exportError"));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const requestReview = async (id: number) => {
+    try {
+      const result = await commands.requestTrainingCorrection(id);
+      if (result.status !== "ok") throw new Error(String(result.error));
+    } catch {
+      toast.error(t("settings.history.correctionUnavailable"));
+    }
+  };
+
   const openRecordingsFolder = async () => {
     try {
       const result = await commands.openRecordingsFolder();
@@ -262,6 +346,7 @@ export const HistorySettings: React.FC = () => {
                 getAudioUrl={getAudioUrl}
                 deleteAudio={deleteAudioEntry}
                 retryTranscription={retryHistoryEntry}
+                onReview={() => void requestReview(entry.id)}
               />
             ))}
           </div>
@@ -286,10 +371,39 @@ export const HistorySettings: React.FC = () => {
             label={t("settings.history.openFolder")}
           />
         </div>
-        <div className="bg-background border border-mid-gray/20 rounded-lg overflow-visible">
+        <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 border border-mid-gray/20 rounded-t-lg bg-background">
+          <div className="flex gap-2">
+            {(["all", "pending", "reviewed"] as HistoryFilter[]).map((value) => (
+              <Button key={value} size="sm" variant={filter === value ? "primary" : "secondary"} onClick={() => setFilter(value)}>{t(`settings.history.filter.${value}`)}</Button>
+            ))}
+          </div>
+          {storageSummary && <div className="flex flex-wrap gap-x-2 text-xs text-text/60">
+            <span>{t("settings.history.trainingStatusSummary", {
+              reviewed: storageSummary.reviewed_count,
+              assumedCorrect: storageSummary.timeout_assumed_correct_count,
+              corrected: storageSummary.corrected_count,
+              excluded: storageSummary.excluded_count,
+              pending: storageSummary.pending_count,
+            })}</span>
+            <span>{t("settings.history.trainingSummary", { count: storageSummary.candidate_count, duration: storageSummary.valid_audio_duration_seconds.toFixed(1), bytes: storageSummary.valid_audio_bytes, unavailable: storageSummary.unavailable_audio_count })}</span>
+          </div>}
+        </div>
+        <div className="bg-background border-x border-b border-mid-gray/20 rounded-b-lg overflow-visible">
           {content}
         </div>
+        <div className="px-4 py-3 flex flex-wrap items-center gap-3">
+          <label className="text-xs flex items-center gap-2"><input type="checkbox" checked={includeTimeout} onChange={(event) => setIncludeTimeout(event.target.checked)} />{t("settings.history.includeTimeout")}</label>
+          <Button size="sm" onClick={() => void exportDataset()} disabled={exporting}><Download className="w-4 h-4" />{t("settings.history.export")}</Button>
+        </div>
       </div>
+      <CorrectionDialog
+        entry={correctionEntry}
+        getAudioUrl={getAudioUrl}
+        onClose={() => {
+          setCorrectionEntry(null);
+          onCorrectionHandled();
+        }}
+      />
     </div>
   );
 };
@@ -301,6 +415,7 @@ interface HistoryEntryProps {
   getAudioUrl: (fileName: string) => Promise<string | null>;
   deleteAudio: (id: number) => Promise<void>;
   retryTranscription: (id: number) => Promise<void>;
+  onReview: () => void;
 }
 
 const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
@@ -310,6 +425,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   getAudioUrl,
   deleteAudio,
   retryTranscription,
+  onReview,
 }) => {
   const { t, i18n } = useTranslation();
   const [showCopied, setShowCopied] = useState(false);
@@ -358,7 +474,10 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   return (
     <div className="px-4 py-2 pb-5 flex flex-col gap-3">
       <div className="flex justify-between items-center">
-        <p className="text-sm font-medium">{formattedDate}</p>
+        <div className="flex items-center gap-2">
+          <p className="text-sm font-medium">{formattedDate}</p>
+          {entry.training_candidate && <span className="rounded bg-mid-gray/15 px-1.5 py-0.5 text-xs text-text/70">{t(`settings.history.status.${entry.review_status}`)}</span>}
+        </div>
         <div className="flex items-center">
           <IconButton
             onClick={handleCopyText}
@@ -387,9 +506,14 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
               fill={entry.saved ? "currentColor" : "none"}
             />
           </IconButton>
+          {entry.training_candidate && entry.review_status === "pending" && (
+            <IconButton onClick={onReview} title={t("settings.history.review")}>
+              <Pencil width={16} height={16} />
+            </IconButton>
+          )}
           <IconButton
             onClick={handleRetranscribe}
-            disabled={retrying}
+            disabled={retrying || entry.training_candidate}
             title={t("settings.history.retranscribe")}
           >
             <RotateCcw
@@ -443,5 +567,77 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
 
       <AudioPlayer onLoadRequest={handleLoadAudio} className="w-full" />
     </div>
+  );
+};
+
+const CorrectionDialog: React.FC<{
+  entry: HistoryEntry | null;
+  getAudioUrl: (fileName: string) => Promise<string | null>;
+  onClose: () => void;
+}> = ({ entry, getAudioUrl, onClose }) => {
+  const { t } = useTranslation();
+  const [text, setText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => setText(entry?.transcription_text ?? ""), [entry]);
+  if (!entry) return null;
+  const pending = entry.training_candidate && entry.review_status === "pending";
+  const persist = async (exclude: boolean, explicitlyCorrect = false) => {
+    if (!pending) {
+      toast.error(t("settings.history.correctionUnavailable"));
+      return;
+    }
+    setSaving(true);
+    try {
+      const result = exclude
+        ? await commands.excludeTrainingCandidate(entry.id)
+        : explicitlyCorrect
+          ? await commands.explicitlyConfirmTrainingCandidate(entry.id)
+          : await commands.saveTrainingCorrection(entry.id, text);
+      const persisted = exclude
+        ? result.status === "ok" && result.data.review_status === "excluded"
+        : explicitlyCorrect
+          ? result.status === "ok" && result.data.review_status === "explicitly_correct"
+          : result.status === "ok" &&
+            result.data.review_status === "corrected" &&
+            result.data.corrected_verbatim === text;
+      if (!persisted) {
+        throw new Error("Correction was not persisted");
+      }
+      onClose();
+    } catch (error) {
+      console.error("Failed to persist training correction:", error);
+      toast.error(t("settings.history.correctionSaveError"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open
+      title={t("settings.history.correctionTitle")}
+      description={t("settings.history.correctionDescription")}
+      closeLabel={t("settings.history.cancel")}
+      onOpenChange={(open) => !open && onClose()}
+      initialFocusRef={inputRef}
+      footer={<div className="flex justify-end gap-2">
+        <Button variant="secondary" onClick={onClose} disabled={saving}>{t("settings.history.cancel")}</Button>
+        <Button variant="secondary" onClick={() => void persist(true)} disabled={saving}>{t("settings.history.exclude")}</Button>
+        <Button variant="secondary" onClick={() => void persist(false, true)} disabled={saving}>{t("settings.history.confirmCorrect")}</Button>
+        <Button onClick={() => void persist(false)} disabled={saving}>{t("settings.history.saveCorrection")}</Button>
+      </div>}
+    >
+      <div className="space-y-4">
+        <div>
+          <p className="text-xs font-medium text-mid-gray uppercase tracking-wide">{t("settings.history.modelOutput")}</p>
+          <p className="mt-1 rounded-md bg-mid-gray/10 p-3 text-sm whitespace-pre-wrap break-words select-text">{entry.transcription_text}</p>
+        </div>
+        <label className="block text-sm font-medium" htmlFor="training-correction">{t("settings.history.correctionLabel")}</label>
+        <textarea ref={inputRef} id="training-correction" className="w-full min-h-28 rounded-md border border-mid-gray/30 bg-background p-3 text-sm" value={text} disabled={saving} onChange={(event) => setText(event.target.value)} />
+        <AudioPlayer onLoadRequest={() => getAudioUrl(entry.file_name)} className="w-full" />
+      </div>
+    </Dialog>
   );
 };

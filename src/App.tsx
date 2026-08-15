@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useState, useRef, type ReactNode } from "react";
 import { toast, Toaster } from "sonner";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
@@ -15,18 +15,30 @@ import Footer from "./components/footer";
 import Onboarding, { AccessibilityOnboarding } from "./components/onboarding";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar, SidebarSection, SECTIONS_CONFIG } from "./components/Sidebar";
+import { HistorySettings } from "./components/settings/history/HistorySettings";
 import { WhatsNewGate } from "./components/whats-new";
 import { useSettings } from "./hooks/useSettings";
 import { useSettingsStore } from "./stores/settingsStore";
-import { commands } from "@/bindings";
+import { commands, events } from "@/bindings";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 
 type OnboardingStep = "accessibility" | "model" | "done";
 
-const renderSettingsContent = (section: SidebarSection) => {
+const renderSettingsContent = (
+  section: SidebarSection,
+  correctionEntryId: number | null,
+  onCorrectionHandled: () => void,
+) => {
   const ActiveComponent =
     SECTIONS_CONFIG[section]?.component || SECTIONS_CONFIG.general.component;
-  return <ActiveComponent />;
+  return section === "history" ? (
+    <HistorySettings
+      correctionEntryId={correctionEntryId}
+      onCorrectionHandled={onCorrectionHandled}
+    />
+  ) : (
+    <ActiveComponent />
+  );
 };
 
 function App() {
@@ -39,6 +51,8 @@ function App() {
   const [isReturningUser, setIsReturningUser] = useState(false);
   const [currentSection, setCurrentSection] =
     useState<SidebarSection>("general");
+  const [correctionEntryId, setCorrectionEntryId] = useState<number | null>(null);
+  const clearCorrectionEntry = useCallback(() => setCorrectionEntryId(null), []);
   const { settings, updateSetting } = useSettings();
   const direction = getLanguageDirection(i18n.language);
   const refreshAudioDevices = useSettingsStore(
@@ -97,6 +111,18 @@ function App() {
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [settings?.debug_mode, updateSetting]);
+
+  // This listener lives in App (rather than History) so an intentional focus
+  // handoff cannot be lost while the History section is mounting.
+  useEffect(() => {
+    const unlisten = events.correctionRequestPayload.listen((event) => {
+      setCorrectionEntryId(event.payload.history_entry_id);
+      setCurrentSection("history");
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
 
   // Listen for recording errors from the backend and show a toast
   useEffect(() => {
@@ -301,7 +327,10 @@ function App() {
         <div className="flex-1 flex overflow-hidden">
           <Sidebar
             activeSection={currentSection}
-            onSectionChange={setCurrentSection}
+            onSectionChange={(section) => {
+              if (section !== "history") clearCorrectionEntry();
+              setCurrentSection(section);
+            }}
           />
           {/* Scrollable content area */}
           <div className="flex-1 flex flex-col overflow-hidden">
@@ -309,7 +338,11 @@ function App() {
               <div className="flex flex-col items-center p-4 gap-4">
                 <AccessibilityPermissions />
                 <SecureInputWarning />
-                {renderSettingsContent(currentSection)}
+                {renderSettingsContent(
+                  currentSection,
+                  correctionEntryId,
+                  clearCorrectionEntry,
+                )}
               </div>
             </div>
           </div>

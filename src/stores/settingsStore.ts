@@ -145,6 +145,10 @@ const settingUpdaters: {
   auto_submit_key: (value) =>
     commands.changeAutoSubmitKeySetting(value as string),
   history_limit: (value) => commands.updateHistoryLimit(value as number),
+  training_mode_enabled: (value) =>
+    commands.changeTrainingModeEnabledSetting(value as boolean),
+  training_review_duration_seconds: (value) =>
+    commands.changeTrainingReviewDurationSetting(value as number),
   post_process_enabled: (value) =>
     commands.changePostProcessEnabledSetting(value as boolean),
   post_process_selected_prompt_id: (value) =>

@@ -403,6 +403,14 @@ pub struct AppSettings {
     pub word_correction_threshold: f64,
     #[serde(default = "default_history_limit")]
     pub history_limit: usize,
+    #[serde(default)]
+    pub training_mode_enabled: bool,
+    /// Popup review duration, constrained to 1–30 seconds at the settings boundary.
+    #[serde(
+        default = "default_training_review_duration_seconds",
+        deserialize_with = "deserialize_training_review_duration_seconds"
+    )]
+    pub training_review_duration_seconds: u64,
     #[serde(default = "default_recording_retention_period")]
     pub recording_retention_period: RecordingRetentionPeriod,
     #[serde(default)]
@@ -572,6 +580,35 @@ fn default_auto_submit() -> bool {
 
 fn default_history_limit() -> usize {
     5
+}
+
+/// Review popups must be visible long enough to notice but never block work for
+/// an excessive duration. This bound is enforced when persisted settings load.
+pub const MIN_TRAINING_REVIEW_DURATION_SECONDS: u64 = 1;
+pub const MAX_TRAINING_REVIEW_DURATION_SECONDS: u64 = 30;
+
+pub fn validate_training_review_duration_seconds(seconds: u64) -> Result<u64, String> {
+    if (MIN_TRAINING_REVIEW_DURATION_SECONDS..=MAX_TRAINING_REVIEW_DURATION_SECONDS)
+        .contains(&seconds)
+    {
+        Ok(seconds)
+    } else {
+        Err(format!(
+            "training review duration must be between {MIN_TRAINING_REVIEW_DURATION_SECONDS} and {MAX_TRAINING_REVIEW_DURATION_SECONDS} seconds"
+        ))
+    }
+}
+
+fn default_training_review_duration_seconds() -> u64 {
+    5
+}
+
+fn deserialize_training_review_duration_seconds<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let seconds = u64::deserialize(deserializer)?;
+    validate_training_review_duration_seconds(seconds).map_err(de::Error::custom)
 }
 
 fn default_recording_retention_period() -> RecordingRetentionPeriod {
@@ -879,6 +916,8 @@ pub fn get_default_settings() -> AppSettings {
         model_unload_timeout: ModelUnloadTimeout::default(),
         word_correction_threshold: default_word_correction_threshold(),
         history_limit: default_history_limit(),
+        training_mode_enabled: false,
+        training_review_duration_seconds: default_training_review_duration_seconds(),
         recording_retention_period: default_recording_retention_period(),
         paste_method: PasteMethod::default(),
         clipboard_handling: ClipboardHandling::default(),
@@ -1152,6 +1191,26 @@ mod tests {
         assert!(settings.filler_word_removal_enabled);
         // Bindings default to empty; the load path merges the real defaults in.
         assert!(settings.bindings.is_empty());
+    }
+
+    #[test]
+    fn legacy_settings_default_training_mode_and_review_duration() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "selected_model": "whisper-small"
+        }))
+        .expect("partial legacy settings should parse");
+
+        assert!(!settings.training_mode_enabled);
+        assert_eq!(settings.training_review_duration_seconds, 5);
+        assert!(!get_default_settings().training_mode_enabled);
+        assert_eq!(get_default_settings().training_review_duration_seconds, 5);
+    }
+
+    #[test]
+    fn training_review_duration_rejects_unsafe_values() {
+        assert!(validate_training_review_duration_seconds(0).is_err());
+        assert!(validate_training_review_duration_seconds(31).is_err());
+        assert_eq!(validate_training_review_duration_seconds(5), Ok(5));
     }
 
     /// Frozen snapshot of a real v0.9.0-era settings store, as written to
