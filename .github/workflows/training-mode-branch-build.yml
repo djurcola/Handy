@@ -1,4 +1,4 @@
-name: Training Mode branch Linux build
+name: Training Mode branch Windows build
 
 on:
   push:
@@ -14,14 +14,14 @@ permissions:
   contents: write
 
 jobs:
-  build-linux-appimage:
-    name: Build Linux x64 AppImage
+  build-windows-installers:
+    name: Build Windows x64 installers
     uses: ./.github/workflows/build.yml
     with:
-      platform: ubuntu-24.04
-      target: x86_64-unknown-linux-gnu
-      build-args: --bundles appimage
-      asset-prefix: handy-training-mode
+      platform: windows-latest
+      target: x86_64-pc-windows-msvc
+      build-args: ""
+      asset-prefix: handy-training-mode-windows
       upload-artifacts: true
       sign-binaries: false
       ref: ${{ github.sha }}
