@@ -1686,12 +1686,17 @@ mod tests {
         let exports = temp.path().join("exports");
         fs::create_dir(&recordings).expect("recordings");
         let conn = setup_conn();
-        for (name, profile) in [("held.wav", "unassisted_held_out"), ("legacy.wav", "legacy_unclassified")] {
+        for (name, profile) in [
+            ("held.wav", "unassisted_held_out"),
+            ("legacy.wav", "legacy_unclassified"),
+        ] {
             insert_training_entry(&conn, name, "raw", "explicitly_correct", None);
             conn.execute("UPDATE transcription_history SET training_capture_profile = ?1 WHERE file_name = ?2", params![profile, name]).expect("profile");
             write_wav(&recordings.join(name));
         }
-        let summary = HistoryManager::export_training_dataset_with(&conn, &recordings, &exports, true).expect("export");
+        let summary =
+            HistoryManager::export_training_dataset_with(&conn, &recordings, &exports, true)
+                .expect("export");
         assert_eq!(summary.exported_count, 0);
     }
 

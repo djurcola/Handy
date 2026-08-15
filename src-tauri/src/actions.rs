@@ -724,11 +724,25 @@ impl ShortcutAction for TranscribeAction {
                     // engine text and provenance are from one policy-controlled run.
                     let transcription_result = if training_mode_enabled_at_stop {
                         tm.cancel_stream();
-                        tm.transcribe_with_capture_policy(samples, CapturePolicy { profile: training_profile })
+                        tm.transcribe_with_capture_policy(
+                            samples,
+                            CapturePolicy {
+                                profile: training_profile,
+                            },
+                        )
                     } else {
                         match tm.finalize_stream() {
-                            Ok(Some(text)) if !text.trim().is_empty() => Ok(crate::managers::transcription::TranscriptionResult { engine_output: text.clone(), operational_text: text, custom_word_adjusted_text: None, custom_words_mode: "off".to_string() }),
-                            Ok(_) => tm.transcribe_with_capture_policy(samples, CapturePolicy::normal()),
+                            Ok(Some(text)) if !text.trim().is_empty() => {
+                                Ok(crate::managers::transcription::TranscriptionResult {
+                                    engine_output: text.clone(),
+                                    operational_text: text,
+                                    custom_word_adjusted_text: None,
+                                    custom_words_mode: "off".to_string(),
+                                })
+                            }
+                            Ok(_) => {
+                                tm.transcribe_with_capture_policy(samples, CapturePolicy::normal())
+                            }
                             Err(err) => Err(err),
                         }
                     };
@@ -766,7 +780,11 @@ impl ShortcutAction for TranscribeAction {
 
                     match transcription_result {
                         Ok(transcription) => {
-                            debug!("Transcription completed in {:?}: '{}'", transcription_time.elapsed(), transcription.operational_text);
+                            debug!(
+                                "Transcription completed in {:?}: '{}'",
+                                transcription_time.elapsed(),
+                                transcription.operational_text
+                            );
                             let raw_transcription = transcription.engine_output;
                             let operational_transcription = transcription.operational_text;
                             let capture_is_held_out = training_mode_enabled_at_stop
@@ -780,7 +798,11 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
                             let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(&ah, &operational_transcription, post_process && !capture_is_held_out),
+                                process_transcription_output(
+                                    &ah,
+                                    &operational_transcription,
+                                    post_process && !capture_is_held_out,
+                                ),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
                             .await
@@ -802,7 +824,8 @@ impl ShortcutAction for TranscribeAction {
                             // producer. A candidate requires verified audio and direct,
                             // non-blank model output; post-processing never affects it.
                             let training_mode_enabled = training_mode_enabled_at_stop;
-                            let training_candidate = training_mode_enabled && !raw_transcription.trim().is_empty();
+                            let training_candidate =
+                                training_mode_enabled && !raw_transcription.trim().is_empty();
 
                             // A review can only be scheduled for the specific,
                             // successfully persisted candidate. Persistence failure
@@ -813,11 +836,27 @@ impl ShortcutAction for TranscribeAction {
                                     raw_transcription,
                                     post_process && !capture_is_held_out,
                                     processed.post_processed_text.clone(),
-                                    if capture_is_held_out { None } else { processed.post_process_prompt.clone() },
+                                    if capture_is_held_out {
+                                        None
+                                    } else {
+                                        processed.post_process_prompt.clone()
+                                    },
                                     training_candidate,
                                     Some("shortcut".to_string()),
                                     tm.get_current_model(),
-                                    if training_mode_enabled { match training_profile { TrainingCaptureProfile::AssistedTrain => "assisted_train", TrainingCaptureProfile::UnassistedHeldOut => "unassisted_held_out" }.to_string() } else { "legacy_unclassified".to_string() },
+                                    if training_mode_enabled {
+                                        match training_profile {
+                                            TrainingCaptureProfile::AssistedTrain => {
+                                                "assisted_train"
+                                            }
+                                            TrainingCaptureProfile::UnassistedHeldOut => {
+                                                "unassisted_held_out"
+                                            }
+                                        }
+                                        .to_string()
+                                    } else {
+                                        "legacy_unclassified".to_string()
+                                    },
                                     transcription.custom_words_mode,
                                     transcription.custom_word_adjusted_text,
                                 ) {

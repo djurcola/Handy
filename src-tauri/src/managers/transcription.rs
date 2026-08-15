@@ -250,8 +250,14 @@ pub struct CapturePolicy {
 }
 
 impl CapturePolicy {
-    pub fn normal() -> Self { Self { profile: TrainingCaptureProfile::AssistedTrain } }
-    pub fn is_unassisted(self) -> bool { self.profile == TrainingCaptureProfile::UnassistedHeldOut }
+    pub fn normal() -> Self {
+        Self {
+            profile: TrainingCaptureProfile::AssistedTrain,
+        }
+    }
+    pub fn is_unassisted(self) -> bool {
+        self.profile == TrainingCaptureProfile::UnassistedHeldOut
+    }
 }
 
 fn settings_for_capture_policy(mut settings: AppSettings, policy: CapturePolicy) -> AppSettings {
@@ -1175,7 +1181,9 @@ impl TranscriptionManager {
     }
 
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
-        Ok(self.transcribe_with_capture_policy(audio, CapturePolicy::normal())?.operational_text)
+        Ok(self
+            .transcribe_with_capture_policy(audio, CapturePolicy::normal())?
+            .operational_text)
     }
 
     /// Produces raw engine output and only applies transformations allowed by the
@@ -1204,8 +1212,10 @@ impl TranscriptionManager {
             debug!("Empty audio vector");
             self.maybe_unload_immediately("empty audio");
             return Ok(TranscriptionResult {
-                engine_output: String::new(), operational_text: String::new(),
-                custom_word_adjusted_text: None, custom_words_mode: "off".to_string(),
+                engine_output: String::new(),
+                operational_text: String::new(),
+                custom_word_adjusted_text: None,
+                custom_words_mode: "off".to_string(),
             });
         }
 
@@ -1514,7 +1524,8 @@ impl TranscriptionManager {
             "whisper_initial_prompt"
         } else {
             "post_decode_fuzzy"
-        }.to_string();
+        }
+        .to_string();
         let filtered_result = operational_text_for_capture(
             engine_output.clone(),
             &settings,
@@ -1524,9 +1535,15 @@ impl TranscriptionManager {
             &model_languages,
         );
         let custom_word_adjusted_text = if custom_words_mode == "post_decode_fuzzy" {
-            let adjusted = apply_custom_words(&engine_output, &settings.custom_words, settings.word_correction_threshold);
+            let adjusted = apply_custom_words(
+                &engine_output,
+                &settings.custom_words,
+                settings.word_correction_threshold,
+            );
             (adjusted != engine_output).then_some(adjusted)
-        } else { None };
+        } else {
+            None
+        };
 
         let et = std::time::Instant::now();
         let translation_note = if settings.translate_to_english {
@@ -1807,8 +1824,14 @@ fn post_process_transcription_text(
 ) -> String {
     fail_open_text_transform(raw, |raw| {
         let corrected = if !settings.custom_words.is_empty() && !custom_words_already_prompted {
-            apply_custom_words(&raw, &settings.custom_words, settings.word_correction_threshold)
-        } else { raw };
+            apply_custom_words(
+                &raw,
+                &settings.custom_words,
+                settings.word_correction_threshold,
+            )
+        } else {
+            raw
+        };
         // Last-resort language evidence: confidence-gated detection from the
         // transcribed text itself, constrained to the model's languages. Only
         // consulted when it can change the outcome (built-in gated fillers).
