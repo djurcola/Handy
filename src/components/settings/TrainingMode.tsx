@@ -16,6 +16,7 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
     const { getSetting, updateSetting, isUpdating } = useSettings();
     const enabled = getSetting("training_mode_enabled") ?? false;
     const reviewDuration = getSetting("training_review_duration_seconds") ?? 5;
+    const profile = getSetting("training_capture_profile") ?? "assisted_train";
 
     const handleDurationChange = (event: React.ChangeEvent<HTMLInputElement>) => {
       const seconds = Number.parseInt(event.target.value, 10);
@@ -35,6 +36,23 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
           descriptionMode={descriptionMode}
           grouped={grouped}
         />
+        <SettingContainer
+          title={t("settings.advanced.trainingMode.profile.title")}
+          description={t("settings.advanced.trainingMode.profile.description")}
+          descriptionMode={descriptionMode}
+          grouped={grouped}
+          layout="horizontal"
+        >
+          <select
+            value={profile}
+            onChange={(event) => updateSetting("training_capture_profile", event.target.value as typeof profile)}
+            disabled={isUpdating("training_capture_profile")}
+            className="rounded border border-border bg-background px-2 py-1 text-sm text-text"
+          >
+            <option value="assisted_train">{t("settings.advanced.trainingMode.profile.assisted")}</option>
+            <option value="unassisted_held_out">{t("settings.advanced.trainingMode.profile.unassisted")}</option>
+          </select>
+        </SettingContainer>
         <SettingContainer
           title={t("settings.advanced.trainingMode.reviewDuration.title")}
           description={t("settings.advanced.trainingMode.reviewDuration.description")}

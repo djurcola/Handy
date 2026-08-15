@@ -403,6 +403,9 @@ mod tests {
             reviewed_at: None,
             source_classification: None,
             transcription_model_id: None,
+            training_capture_profile: "legacy_unclassified".to_string(),
+            custom_words_mode: "unknown".to_string(),
+            custom_word_adjusted_text: None,
         }
     }
 

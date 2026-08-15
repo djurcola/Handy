@@ -259,6 +259,12 @@
       "trainingMode": {
         "label": "Training Mode",
         "description": "Keep eligible interactive recordings for future transcript review.",
+        "profile": {
+          "title": "Capture Profile",
+          "description": "Choose whether reviewed data is used for training or held out for comparison.",
+          "assisted": "Assisted data for training",
+          "unassisted": "Unassisted held-out data (words and post-processing disabled)"
+        },
         "reviewDuration": {
           "title": "Review Duration",
           "description": "How long a future review notification remains visible (1–30 seconds).",

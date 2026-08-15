@@ -5,7 +5,7 @@ use crate::audio_toolkit::{
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
 use crate::settings::{
-    get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting,
+    get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting, TrainingCaptureProfile,
     TranscribeAcceleratorSetting,
 };
 use anyhow::Result;
@@ -242,6 +242,33 @@ impl Drop for StreamWorkerGuard {
             Ordering::Acquire,
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturePolicy {
+    pub profile: TrainingCaptureProfile,
+}
+
+impl CapturePolicy {
+    pub fn normal() -> Self { Self { profile: TrainingCaptureProfile::AssistedTrain } }
+    pub fn is_unassisted(self) -> bool { self.profile == TrainingCaptureProfile::UnassistedHeldOut }
+}
+
+fn settings_for_capture_policy(mut settings: AppSettings, policy: CapturePolicy) -> AppSettings {
+    if policy.is_unassisted() {
+        settings.custom_words.clear();
+        settings.translate_to_english = false;
+        settings.filler_word_removal_enabled = false;
+    }
+    settings
+}
+
+#[derive(Clone, Debug)]
+pub struct TranscriptionResult {
+    pub engine_output: String,
+    pub operational_text: String,
+    pub custom_word_adjusted_text: Option<String>,
+    pub custom_words_mode: String,
 }
 
 #[derive(Clone)]
@@ -1148,6 +1175,16 @@ impl TranscriptionManager {
     }
 
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
+        Ok(self.transcribe_with_capture_policy(audio, CapturePolicy::normal())?.operational_text)
+    }
+
+    /// Produces raw engine output and only applies transformations allowed by the
+    /// capture policy. The policy is per-capture and never writes settings.
+    pub fn transcribe_with_capture_policy(
+        &self,
+        audio: Vec<f32>,
+        policy: CapturePolicy,
+    ) -> Result<TranscriptionResult> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
             return Err(anyhow::anyhow!(
@@ -1166,7 +1203,10 @@ impl TranscriptionManager {
         if audio.is_empty() {
             debug!("Empty audio vector");
             self.maybe_unload_immediately("empty audio");
-            return Ok(String::new());
+            return Ok(TranscriptionResult {
+                engine_output: String::new(), operational_text: String::new(),
+                custom_word_adjusted_text: None, custom_words_mode: "off".to_string(),
+            });
         }
 
         // Check if model is loaded, if not try to load it
@@ -1183,8 +1223,8 @@ impl TranscriptionManager {
             }
         }
 
-        // Get current settings for configuration
-        let settings = get_settings(&self.app_handle);
+        // Get a per-capture settings snapshot. Held-out policy never mutates it.
+        let settings = settings_for_capture_policy(get_settings(&self.app_handle), policy);
 
         // Validate selected language against the model's supported languages.
         // If the language isn't supported, fall back to "auto" to prevent errors.
@@ -1467,13 +1507,26 @@ impl TranscriptionManager {
         // family). We don't pass a prompt to non-whisper models (it requires the
         // whisper-kind run extension), so they still get fuzzy correction here,
         // same as the ONNX engines.
-        let filtered_result = post_process_transcription_text(
-            result,
+        let engine_output = result;
+        let custom_words_mode = if settings.custom_words.is_empty() {
+            "off"
+        } else if model_is_whisper {
+            "whisper_initial_prompt"
+        } else {
+            "post_decode_fuzzy"
+        }.to_string();
+        let filtered_result = operational_text_for_capture(
+            engine_output.clone(),
             &settings,
+            policy,
             model_is_whisper,
             &output_language,
             &model_languages,
         );
+        let custom_word_adjusted_text = if custom_words_mode == "post_decode_fuzzy" {
+            let adjusted = apply_custom_words(&engine_output, &settings.custom_words, settings.word_correction_threshold);
+            (adjusted != engine_output).then_some(adjusted)
+        } else { None };
 
         let et = std::time::Instant::now();
         let translation_note = if settings.translate_to_english {
@@ -1502,7 +1555,12 @@ impl TranscriptionManager {
 
         self.maybe_unload_immediately("transcription");
 
-        Ok(final_result)
+        Ok(TranscriptionResult {
+            engine_output,
+            operational_text: final_result,
+            custom_word_adjusted_text,
+            custom_words_mode,
+        })
     }
 }
 
@@ -1749,15 +1807,8 @@ fn post_process_transcription_text(
 ) -> String {
     fail_open_text_transform(raw, |raw| {
         let corrected = if !settings.custom_words.is_empty() && !custom_words_already_prompted {
-            apply_custom_words(
-                &raw,
-                &settings.custom_words,
-                settings.word_correction_threshold,
-            )
-        } else {
-            raw
-        };
-
+            apply_custom_words(&raw, &settings.custom_words, settings.word_correction_threshold)
+        } else { raw };
         // Last-resort language evidence: confidence-gated detection from the
         // transcribed text itself, constrained to the model's languages. Only
         // consulted when it can change the outcome (built-in gated fillers).
@@ -1786,6 +1837,28 @@ fn post_process_transcription_text(
 
         normalize_transcription_output(&without_fillers)
     })
+}
+
+fn operational_text_for_capture(
+    raw: String,
+    settings: &AppSettings,
+    policy: CapturePolicy,
+    custom_words_already_prompted: bool,
+    output_language: &OutputLanguageEvidence,
+    supported_languages: &[String],
+) -> String {
+    if policy.is_unassisted() {
+        // Held-out data must remain exactly as the engine returned it.
+        raw
+    } else {
+        post_process_transcription_text(
+            raw,
+            settings,
+            custom_words_already_prompted,
+            output_language,
+            supported_languages,
+        )
+    }
 }
 
 /// Optional text cleanup must never discard a successful model result. The
@@ -2192,6 +2265,37 @@ mod tests {
         });
 
         assert_eq!(result, raw);
+    }
+
+    #[test]
+    fn unassisted_capture_forces_raw_text_and_disables_handy_text_transform_settings() {
+        let settings = AppSettings {
+            custom_words: vec!["BESS".to_string()],
+            translate_to_english: true,
+            filler_word_removal_enabled: true,
+            ..Default::default()
+        };
+        let policy = CapturePolicy {
+            profile: TrainingCaptureProfile::UnassistedHeldOut,
+        };
+        let capture_settings = settings_for_capture_policy(settings, policy);
+
+        assert!(capture_settings.custom_words.is_empty());
+        assert!(!capture_settings.translate_to_english);
+        assert!(!capture_settings.filler_word_removal_enabled);
+
+        let raw = "uh bess at thirty seven point five degrees".to_string();
+        assert_eq!(
+            operational_text_for_capture(
+                raw.clone(),
+                &capture_settings,
+                policy,
+                false,
+                &OutputLanguageEvidence::Unknown,
+                &languages(&["en"]),
+            ),
+            raw
+        );
     }
 
     #[test]

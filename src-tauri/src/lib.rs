@@ -606,6 +606,7 @@ pub fn run(cli_args: CliArgs) {
             shortcut::reset_binding,
             shortcut::change_ptt_setting,
             shortcut::change_training_mode_enabled_setting,
+            shortcut::change_training_capture_profile_setting,
             shortcut::change_training_review_duration_setting,
             shortcut::change_audio_feedback_setting,
             shortcut::change_audio_feedback_volume_setting,

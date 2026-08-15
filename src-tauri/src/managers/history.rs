@@ -43,6 +43,12 @@ static MIGRATIONS: &[M] = &[
         "ALTER TABLE transcription_history ADD COLUMN source_classification TEXT;
          ALTER TABLE transcription_history ADD COLUMN transcription_model_id TEXT;",
     ),
+    // Never infer provenance for records captured before clean-corpus support.
+    M::up(
+        "ALTER TABLE transcription_history ADD COLUMN training_capture_profile TEXT NOT NULL DEFAULT 'legacy_unclassified';
+         ALTER TABLE transcription_history ADD COLUMN custom_words_mode TEXT NOT NULL DEFAULT 'unknown';
+         ALTER TABLE transcription_history ADD COLUMN custom_word_adjusted_text TEXT;",
+    ),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -162,6 +168,9 @@ pub struct HistoryEntry {
     pub source_classification: Option<String>,
     /// Active model identifier at capture time when known; null for legacy/unavailable rows.
     pub transcription_model_id: Option<String>,
+    pub training_capture_profile: String,
+    pub custom_words_mode: String,
+    pub custom_word_adjusted_text: Option<String>,
 }
 
 pub struct HistoryManager {
@@ -322,6 +331,9 @@ impl HistoryManager {
             reviewed_at: row.get("reviewed_at")?,
             source_classification: row.get("source_classification")?,
             transcription_model_id: row.get("transcription_model_id")?,
+            training_capture_profile: row.get("training_capture_profile")?,
+            custom_words_mode: row.get("custom_words_mode")?,
+            custom_word_adjusted_text: row.get("custom_word_adjusted_text")?,
         })
     }
 
@@ -341,6 +353,9 @@ impl HistoryManager {
         training_candidate: bool,
         source_classification: Option<String>,
         transcription_model_id: Option<String>,
+        training_capture_profile: String,
+        custom_words_mode: String,
+        custom_word_adjusted_text: Option<String>,
     ) -> Result<HistoryEntry> {
         let timestamp = Utc::now().timestamp();
         let title = self.format_timestamp_title(timestamp);
@@ -348,19 +363,11 @@ impl HistoryManager {
         let conn = self.get_connection()?;
         conn.execute(
             "INSERT INTO transcription_history (
-                file_name,
-                timestamp,
-                saved,
-                title,
-                transcription_text,
-                post_processed_text,
-                post_process_prompt,
-                post_process_requested,
-                training_candidate,
-                review_status,
-                corrected_verbatim,
-                reviewed_at, source_classification, transcription_model_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                file_name, timestamp, saved, title, transcription_text, post_processed_text,
+                post_process_prompt, post_process_requested, training_candidate, review_status,
+                corrected_verbatim, reviewed_at, source_classification, transcription_model_id,
+                training_capture_profile, custom_words_mode, custom_word_adjusted_text
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 &file_name,
                 timestamp,
@@ -380,6 +387,9 @@ impl HistoryManager {
                 Option::<i64>::None,
                 &source_classification,
                 &transcription_model_id,
+                &training_capture_profile,
+                &custom_words_mode,
+                &custom_word_adjusted_text,
             ],
         )?;
 
@@ -403,6 +413,9 @@ impl HistoryManager {
             reviewed_at: None,
             source_classification,
             transcription_model_id,
+            training_capture_profile,
+            custom_words_mode,
+            custom_word_adjusted_text,
         };
 
         debug!("Saved history entry with id {}", entry.id);
@@ -486,7 +499,7 @@ impl HistoryManager {
 
         let entry = conn
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
@@ -605,7 +618,7 @@ impl HistoryManager {
             params![status, corrected_verbatim, Utc::now().timestamp(), id],
         )?;
         let entry = transaction.query_row(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history WHERE id = ?1",
             params![id], Self::map_history_entry,
         ).optional()?.ok_or_else(|| anyhow!("History entry {} not found", id))?;
@@ -626,7 +639,7 @@ impl HistoryManager {
         )?;
         let entry = transaction
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
@@ -791,7 +804,7 @@ impl HistoryManager {
             (None, Some(_)) => " LIMIT ?1",
         };
         let sql = format!(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id FROM transcription_history WHERE {filter_sql}{cursor_sql} ORDER BY id DESC{limit_sql}"
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE {filter_sql}{cursor_sql} ORDER BY id DESC{limit_sql}"
         );
         let fetch_count = limit.map(|value| (value + 1) as i64);
         let mut statement = conn.prepare(&sql)?;
@@ -857,7 +870,7 @@ impl HistoryManager {
         conn: &Connection,
         recordings_dir: &Path,
     ) -> Result<TrainingStorageSummary> {
-        let mut statement = conn.prepare("SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id FROM transcription_history WHERE training_candidate = 1")?;
+        let mut statement = conn.prepare("SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE training_candidate = 1")?;
         let entries = statement
             .query_map([], Self::map_history_entry)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -933,7 +946,7 @@ impl HistoryManager {
             "('corrected', 'explicitly_correct')"
         };
         let sql = format!(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id FROM transcription_history WHERE training_candidate = 1 AND review_status IN {statuses} ORDER BY id ASC"
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE training_candidate = 1 AND training_capture_profile = 'assisted_train' AND review_status IN {statuses} ORDER BY id ASC"
         );
         let mut statement = conn.prepare(&sql)?;
         let entries = statement
@@ -984,7 +997,7 @@ impl HistoryManager {
             for (entry, path, duration, bytes, label) in validated {
                 let relative = format!("audio/{:020}.wav", entry.id);
                 fs::copy(&path, staging.join(&relative))?;
-                records.push(serde_json::json!({"history_id":entry.id,"audio_path":relative,"direct_transcription":entry.transcription_text,"corrected_text":entry.corrected_verbatim,"label":label,"postprocessed_text":entry.post_processed_text,"postprocess_prompt":entry.post_process_prompt,"review_status":entry.review_status,"timestamp":entry.timestamp,"audio_duration_seconds":duration,"source_classification":entry.source_classification,"source_classification_available":entry.source_classification.is_some(),"transcription_model_id":entry.transcription_model_id,"transcription_model_id_available":entry.transcription_model_id.is_some(),"app_version":env!("CARGO_PKG_VERSION")}));
+                records.push(serde_json::json!({"history_id":entry.id,"audio_path":relative,"direct_transcription":entry.transcription_text,"custom_word_adjusted_text":entry.custom_word_adjusted_text,"corrected_text":entry.corrected_verbatim,"label":label,"postprocessed_text":entry.post_processed_text,"review_status":entry.review_status,"training_capture_profile":entry.training_capture_profile,"custom_words_mode":entry.custom_words_mode,"timestamp":entry.timestamp,"audio_duration_seconds":duration,"source_classification":entry.source_classification,"source_classification_available":entry.source_classification.is_some(),"transcription_model_id":entry.transcription_model_id,"transcription_model_id_available":entry.transcription_model_id.is_some(),"app_version":env!("CARGO_PKG_VERSION")}));
                 summary.exported_count += 1;
                 summary.duration_seconds += duration;
                 summary.bytes += bytes;
@@ -1053,7 +1066,8 @@ impl HistoryManager {
                 training_candidate,
                 review_status,
                 corrected_verbatim,
-                reviewed_at, source_classification, transcription_model_id
+                reviewed_at, source_classification, transcription_model_id,
+                training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history
              ORDER BY timestamp DESC
              LIMIT 1",
@@ -1084,7 +1098,8 @@ impl HistoryManager {
                 training_candidate,
                 review_status,
                 corrected_verbatim,
-                reviewed_at, source_classification, transcription_model_id
+                reviewed_at, source_classification, transcription_model_id,
+                training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history
              WHERE transcription_text != ''
              ORDER BY timestamp DESC
@@ -1142,7 +1157,8 @@ impl HistoryManager {
                 training_candidate,
                 review_status,
                 corrected_verbatim,
-                reviewed_at, source_classification, transcription_model_id
+                reviewed_at, source_classification, transcription_model_id,
+                training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history
              WHERE id = ?1",
         )?;
@@ -1218,7 +1234,10 @@ mod tests {
                 corrected_verbatim TEXT,
                 reviewed_at INTEGER,
                 source_classification TEXT,
-                transcription_model_id TEXT
+                transcription_model_id TEXT,
+                training_capture_profile TEXT NOT NULL DEFAULT 'legacy_unclassified',
+                custom_words_mode TEXT NOT NULL DEFAULT 'unknown',
+                custom_word_adjusted_text TEXT
             );",
         )
         .expect("create transcription_history table");
@@ -1289,13 +1308,15 @@ mod tests {
 
         let entry = conn
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
                  FROM transcription_history WHERE file_name = 'legacy.wav'",
                 [],
                 HistoryManager::map_history_entry,
             )
             .expect("read migrated history entry");
         assert_eq!(entry.transcription_text, "original output");
+        assert_eq!(entry.training_capture_profile, "legacy_unclassified");
+        assert_eq!(entry.custom_words_mode, "unknown");
         assert!(!entry.training_candidate);
         assert_eq!(entry.review_status, TrainingReviewStatus::NotRequested);
         assert_eq!(entry.corrected_verbatim, None);
@@ -1541,7 +1562,7 @@ mod tests {
         corrected: Option<&str>,
     ) -> i64 {
         conn.execute(
-            "INSERT INTO transcription_history (file_name, timestamp, saved, title, transcription_text, post_process_requested, training_candidate, review_status, corrected_verbatim) VALUES (?1, ?2, 0, 'test', ?3, 0, 1, ?4, ?5)",
+            "INSERT INTO transcription_history (file_name, timestamp, saved, title, transcription_text, post_process_requested, training_candidate, review_status, corrected_verbatim, training_capture_profile, custom_words_mode) VALUES (?1, ?2, 0, 'test', ?3, 0, 1, ?4, ?5, 'assisted_train', 'off')",
             params![file_name, 1_i64, text, status, corrected],
         )
         .expect("insert training entry");
@@ -1618,6 +1639,9 @@ mod tests {
         );
         assert_eq!(records[0]["label"], "fixed one");
         assert_eq!(records[1]["label"], "raw two");
+        assert_eq!(records[0]["training_capture_profile"], "assisted_train");
+        assert_eq!(records[0]["custom_words_mode"], "off");
+        assert!(records[0].get("postprocess_prompt").is_none());
         assert_eq!(
             records[0]["audio_path"],
             format!("audio/{corrected:020}.wav")
@@ -1653,6 +1677,22 @@ mod tests {
             timeout_records[0]["transcription_model_id"],
             serde_json::Value::Null
         );
+    }
+
+    #[test]
+    fn training_export_excludes_held_out_and_legacy_records() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let recordings = temp.path().join("recordings");
+        let exports = temp.path().join("exports");
+        fs::create_dir(&recordings).expect("recordings");
+        let conn = setup_conn();
+        for (name, profile) in [("held.wav", "unassisted_held_out"), ("legacy.wav", "legacy_unclassified")] {
+            insert_training_entry(&conn, name, "raw", "explicitly_correct", None);
+            conn.execute("UPDATE transcription_history SET training_capture_profile = ?1 WHERE file_name = ?2", params![profile, name]).expect("profile");
+            write_wav(&recordings.join(name));
+        }
+        let summary = HistoryManager::export_training_dataset_with(&conn, &recordings, &exports, true).expect("export");
+        assert_eq!(summary.exported_count, 0);
     }
 
     #[test]

@@ -5,8 +5,8 @@ use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
-use crate::managers::transcription::StreamWorkKind;
-use crate::managers::transcription::TranscriptionManager;
+use crate::managers::transcription::{CapturePolicy, StreamWorkKind, TranscriptionManager};
+use crate::settings::TrainingCaptureProfile;
 use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID};
 use crate::shortcut;
 use crate::tray::{change_tray_icon, TrayIconState};
@@ -669,6 +669,10 @@ impl ShortcutAction for TranscribeAction {
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
         let post_process = self.post_process;
+        // Immutable snapshot for this capture; it does not alter user preferences.
+        let training_settings = get_settings(app);
+        let training_profile = training_settings.training_capture_profile;
+        let training_mode_enabled_at_stop = training_settings.training_mode_enabled;
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
@@ -716,16 +720,17 @@ impl ShortcutAction for TranscribeAction {
                     // running, finalize it and use its text (all audio was already
                     // fed to the stream); otherwise batch-transcribe the samples.
                     let transcription_time = Instant::now();
-                    let transcription_result = match tm.finalize_stream() {
-                        // A finalized stream with usable text wins. An empty result
-                        // (no active stream, produced nothing, or a finalize error
-                        // after the engine was returned) falls back to a full batch
-                        // transcription of the same audio. A finalize timeout is
-                        // surfaced instead — the worker may still hold the engine,
-                        // so a batch fallback would contend with it.
-                        Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
-                        Ok(_) => tm.transcribe(samples),
-                        Err(err) => Err(err),
+                    // Training captures use the batch seam so the persisted raw
+                    // engine text and provenance are from one policy-controlled run.
+                    let transcription_result = if training_mode_enabled_at_stop {
+                        tm.cancel_stream();
+                        tm.transcribe_with_capture_policy(samples, CapturePolicy { profile: training_profile })
+                    } else {
+                        match tm.finalize_stream() {
+                            Ok(Some(text)) if !text.trim().is_empty() => Ok(crate::managers::transcription::TranscriptionResult { engine_output: text.clone(), operational_text: text, custom_word_adjusted_text: None, custom_words_mode: "off".to_string() }),
+                            Ok(_) => tm.transcribe_with_capture_policy(samples, CapturePolicy::normal()),
+                            Err(err) => Err(err),
+                        }
                     };
 
                     // Await WAV save and verify
@@ -761,11 +766,11 @@ impl ShortcutAction for TranscribeAction {
 
                     match transcription_result {
                         Ok(transcription) => {
-                            debug!(
-                                "Transcription completed in {:?}: '{}'",
-                                transcription_time.elapsed(),
-                                transcription
-                            );
+                            debug!("Transcription completed in {:?}: '{}'", transcription_time.elapsed(), transcription.operational_text);
+                            let raw_transcription = transcription.engine_output;
+                            let operational_transcription = transcription.operational_text;
+                            let capture_is_held_out = training_mode_enabled_at_stop
+                                && training_profile == TrainingCaptureProfile::UnassistedHeldOut;
 
                             if post_process {
                                 if use_streaming_overlay {
@@ -775,7 +780,7 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
                             let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(&ah, &transcription, post_process),
+                                process_transcription_output(&ah, &operational_transcription, post_process && !capture_is_held_out),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
                             .await
@@ -796,8 +801,8 @@ impl ShortcutAction for TranscribeAction {
                             // This shortcut action is the only initial interactive
                             // producer. A candidate requires verified audio and direct,
                             // non-blank model output; post-processing never affects it.
-                            let training_candidate = get_settings(&ah).training_mode_enabled
-                                && !transcription.trim().is_empty();
+                            let training_mode_enabled = training_mode_enabled_at_stop;
+                            let training_candidate = training_mode_enabled && !raw_transcription.trim().is_empty();
 
                             // A review can only be scheduled for the specific,
                             // successfully persisted candidate. Persistence failure
@@ -805,13 +810,16 @@ impl ShortcutAction for TranscribeAction {
                             let review_entry = if wav_saved {
                                 match hm.save_entry(
                                     file_name,
-                                    transcription,
-                                    post_process,
+                                    raw_transcription,
+                                    post_process && !capture_is_held_out,
                                     processed.post_processed_text.clone(),
-                                    processed.post_process_prompt.clone(),
+                                    if capture_is_held_out { None } else { processed.post_process_prompt.clone() },
                                     training_candidate,
                                     Some("shortcut".to_string()),
                                     tm.get_current_model(),
+                                    if training_mode_enabled { match training_profile { TrainingCaptureProfile::AssistedTrain => "assisted_train", TrainingCaptureProfile::UnassistedHeldOut => "unassisted_held_out" }.to_string() } else { "legacy_unclassified".to_string() },
+                                    transcription.custom_words_mode,
+                                    transcription.custom_word_adjusted_text,
                                 ) {
                                     Ok(entry) if entry.training_candidate => Some(entry),
                                     Ok(_) => None,
@@ -903,6 +911,9 @@ impl ShortcutAction for TranscribeAction {
                                     None,
                                     false,
                                     None,
+                                    None,
+                                    "legacy_unclassified".to_string(),
+                                    "unknown".to_string(),
                                     None,
                                 ) {
                                     error!("Failed to save failed history entry: {}", save_err);

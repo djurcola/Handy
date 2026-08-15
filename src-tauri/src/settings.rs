@@ -174,6 +174,19 @@ pub enum AutoSubmitKey {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type)]
 #[serde(rename_all = "snake_case")]
+pub enum TrainingCaptureProfile {
+    AssistedTrain,
+    UnassistedHeldOut,
+}
+
+impl Default for TrainingCaptureProfile {
+    fn default() -> Self {
+        Self::AssistedTrain
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type)]
+#[serde(rename_all = "snake_case")]
 pub enum RecordingRetentionPeriod {
     Never,
     PreserveLimit,
@@ -405,6 +418,9 @@ pub struct AppSettings {
     pub history_limit: usize,
     #[serde(default)]
     pub training_mode_enabled: bool,
+    /// Training-only capture behavior; missing values from existing stores remain assisted.
+    #[serde(default)]
+    pub training_capture_profile: TrainingCaptureProfile,
     /// Popup review duration, constrained to 1–30 seconds at the settings boundary.
     #[serde(
         default = "default_training_review_duration_seconds",
@@ -917,6 +933,7 @@ pub fn get_default_settings() -> AppSettings {
         word_correction_threshold: default_word_correction_threshold(),
         history_limit: default_history_limit(),
         training_mode_enabled: false,
+        training_capture_profile: TrainingCaptureProfile::AssistedTrain,
         training_review_duration_seconds: default_training_review_duration_seconds(),
         recording_retention_period: default_recording_retention_period(),
         paste_method: PasteMethod::default(),
