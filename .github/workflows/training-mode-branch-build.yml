@@ -5,7 +5,11 @@ on:
     branches:
       - agent/handy-training-mode
     paths:
+      - src/**
+      - src-tauri/**
       - .github/workflows/training-mode-branch-build.yml
+      - .github/workflows/build.yml
+      - .github/ci/tauri-unsigned-windows.json
   workflow_dispatch:
 
 permissions:
@@ -28,3 +32,29 @@ jobs:
       upload-artifacts: true
       sign-binaries: false
       ref: ${{ github.sha }}
+
+  test-rust:
+    name: Rust format and test
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libasound2-dev libssl-dev libgtk-layer-shell-dev \
+            libvulkan-dev glslc spirv-headers
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Check formatting and run Rust tests
+        working-directory: src-tauri
+        run: |
+          cargo fmt --check
+          cargo test
