@@ -371,6 +371,10 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
             label={t("settings.history.openFolder")}
           />
         </div>
+        <div className="px-4 py-3 flex flex-wrap items-center gap-3">
+          <label className="text-xs flex items-center gap-2"><input type="checkbox" checked={includeTimeout} onChange={(event) => setIncludeTimeout(event.target.checked)} />{t("settings.history.includeTimeout")}</label>
+          <Button size="sm" onClick={() => void exportDataset()} disabled={exporting}><Download className="w-4 h-4" />{t("settings.history.export")}</Button>
+        </div>
         <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 border border-mid-gray/20 rounded-t-lg bg-background">
           <div className="flex gap-2">
             {(["all", "pending", "reviewed"] as HistoryFilter[]).map((value) => (
@@ -390,10 +394,6 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
         </div>
         <div className="bg-background border-x border-b border-mid-gray/20 rounded-b-lg overflow-visible">
           {content}
-        </div>
-        <div className="px-4 py-3 flex flex-wrap items-center gap-3">
-          <label className="text-xs flex items-center gap-2"><input type="checkbox" checked={includeTimeout} onChange={(event) => setIncludeTimeout(event.target.checked)} />{t("settings.history.includeTimeout")}</label>
-          <Button size="sm" onClick={() => void exportDataset()} disabled={exporting}><Download className="w-4 h-4" />{t("settings.history.export")}</Button>
         </div>
       </div>
       <CorrectionDialog
