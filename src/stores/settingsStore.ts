@@ -6,6 +6,7 @@ import type {
   AudioDevice,
   TranscribeAcceleratorSetting,
   OrtAcceleratorSetting,
+  TrainingCaptureProfile,
 } from "@/bindings";
 import { commands } from "@/bindings";
 
@@ -148,7 +149,9 @@ const settingUpdaters: {
   training_mode_enabled: (value) =>
     commands.changeTrainingModeEnabledSetting(value as boolean),
   training_capture_profile: (value) =>
-    commands.changeTrainingCaptureProfileSetting(value as any),
+    commands.changeTrainingCaptureProfileSetting(
+      value as TrainingCaptureProfile,
+    ),
   training_review_duration_seconds: (value) =>
     commands.changeTrainingReviewDurationSetting(value as number),
   post_process_enabled: (value) =>

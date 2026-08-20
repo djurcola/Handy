@@ -401,6 +401,7 @@ mod tests {
             review_status: crate::managers::history::TrainingReviewStatus::NotRequested,
             corrected_verbatim: None,
             reviewed_at: None,
+            expected_text: None,
             source_classification: None,
             transcription_model_id: None,
             training_capture_profile: "legacy_unclassified".to_string(),

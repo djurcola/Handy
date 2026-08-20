@@ -49,6 +49,48 @@ static MIGRATIONS: &[M] = &[
          ALTER TABLE transcription_history ADD COLUMN custom_words_mode TEXT NOT NULL DEFAULT 'unknown';
          ALTER TABLE transcription_history ADD COLUMN custom_word_adjusted_text TEXT;",
     ),
+    // Custom reading needs a completed capture state in addition to the legacy
+    // review states, plus an optional sentence reference on each history row.
+    // Rebuild the table because SQLite cannot alter an existing CHECK constraint.
+    M::up(
+        "CREATE TABLE transcription_history_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_name TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            saved BOOLEAN NOT NULL DEFAULT 0,
+            title TEXT NOT NULL,
+            transcription_text TEXT NOT NULL,
+            post_processed_text TEXT,
+            post_process_prompt TEXT,
+            post_process_requested BOOLEAN NOT NULL DEFAULT 0,
+            training_candidate BOOLEAN NOT NULL DEFAULT 0,
+            review_status TEXT NOT NULL DEFAULT 'not_requested'
+                CHECK (review_status IN ('not_requested', 'pending', 'timeout_assumed_correct', 'explicitly_correct', 'corrected', 'excluded', 'completed')),
+            corrected_verbatim TEXT,
+            reviewed_at INTEGER,
+            source_classification TEXT,
+            transcription_model_id TEXT,
+            training_capture_profile TEXT NOT NULL DEFAULT 'legacy_unclassified',
+            custom_words_mode TEXT NOT NULL DEFAULT 'unknown',
+            custom_word_adjusted_text TEXT,
+            expected_text TEXT
+        );
+        INSERT INTO transcription_history_new (
+            id, file_name, timestamp, saved, title, transcription_text,
+            post_processed_text, post_process_prompt, post_process_requested,
+            training_candidate, review_status, corrected_verbatim, reviewed_at,
+            source_classification, transcription_model_id, training_capture_profile,
+            custom_words_mode, custom_word_adjusted_text
+        )
+        SELECT id, file_name, timestamp, saved, title, transcription_text,
+               post_processed_text, post_process_prompt, post_process_requested,
+               training_candidate, review_status, corrected_verbatim, reviewed_at,
+               source_classification, transcription_model_id, training_capture_profile,
+               custom_words_mode, custom_word_adjusted_text
+        FROM transcription_history;
+        DROP TABLE transcription_history;
+        ALTER TABLE transcription_history_new RENAME TO transcription_history;",
+    ),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -120,6 +162,7 @@ pub enum TrainingReviewStatus {
     ExplicitlyCorrect,
     Corrected,
     Excluded,
+    Completed,
 }
 
 impl TrainingReviewStatus {
@@ -131,6 +174,7 @@ impl TrainingReviewStatus {
             "explicitly_correct" => Ok(Self::ExplicitlyCorrect),
             "corrected" => Ok(Self::Corrected),
             "excluded" => Ok(Self::Excluded),
+            "completed" => Ok(Self::Completed),
             _ => Err("invalid training review status"),
         }
     }
@@ -145,6 +189,7 @@ impl std::fmt::Display for TrainingReviewStatus {
             Self::ExplicitlyCorrect => "explicitly_correct",
             Self::Corrected => "corrected",
             Self::Excluded => "excluded",
+            Self::Completed => "completed",
         })
     }
 }
@@ -164,6 +209,8 @@ pub struct HistoryEntry {
     pub review_status: TrainingReviewStatus,
     pub corrected_verbatim: Option<String>,
     pub reviewed_at: Option<i64>,
+    /// Sentence shown to the reader for a custom-reading capture.
+    pub expected_text: Option<String>,
     /// Non-secret origin known when this recording was captured; null for legacy rows.
     pub source_classification: Option<String>,
     /// Active model identifier at capture time when known; null for legacy/unavailable rows.
@@ -329,6 +376,7 @@ impl HistoryManager {
                 })?,
             corrected_verbatim: row.get("corrected_verbatim")?,
             reviewed_at: row.get("reviewed_at")?,
+            expected_text: row.get("expected_text")?,
             source_classification: row.get("source_classification")?,
             transcription_model_id: row.get("transcription_model_id")?,
             training_capture_profile: row.get("training_capture_profile")?,
@@ -341,7 +389,7 @@ impl HistoryManager {
         &self.recordings_dir
     }
 
-    /// Save a new history entry to the database.
+    /// Save a new ordinary history entry to the database.
     /// The WAV file should already have been written to the recordings directory.
     pub fn save_entry(
         &self,
@@ -357,6 +405,73 @@ impl HistoryManager {
         custom_words_mode: String,
         custom_word_adjusted_text: Option<String>,
     ) -> Result<HistoryEntry> {
+        self.save_entry_with_status(
+            file_name,
+            transcription_text,
+            post_process_requested,
+            post_processed_text,
+            post_process_prompt,
+            training_candidate,
+            source_classification,
+            transcription_model_id,
+            training_capture_profile,
+            custom_words_mode,
+            custom_word_adjusted_text,
+            if training_candidate {
+                TrainingReviewStatus::Pending
+            } else {
+                TrainingReviewStatus::NotRequested
+            },
+            None,
+        )
+    }
+
+    /// Save a verified custom-reading capture without creating a review-popup
+    /// candidate. Its completed status and profile keep it distinguishable from
+    /// assisted training while preserving the direct model output.
+    pub fn save_custom_reading_entry(
+        &self,
+        file_name: String,
+        transcription_text: String,
+        source_classification: Option<String>,
+        transcription_model_id: Option<String>,
+        expected_text: String,
+        custom_words_mode: String,
+        custom_word_adjusted_text: Option<String>,
+    ) -> Result<HistoryEntry> {
+        self.save_entry_with_status(
+            file_name,
+            transcription_text,
+            false,
+            None,
+            None,
+            true,
+            source_classification,
+            transcription_model_id,
+            crate::custom_reading::CUSTOM_READING_PROFILE.to_string(),
+            custom_words_mode,
+            custom_word_adjusted_text,
+            TrainingReviewStatus::Completed,
+            Some(expected_text),
+        )
+    }
+
+    fn save_entry_with_status(
+        &self,
+        file_name: String,
+        transcription_text: String,
+        post_process_requested: bool,
+        post_processed_text: Option<String>,
+        post_process_prompt: Option<String>,
+        training_candidate: bool,
+        source_classification: Option<String>,
+        transcription_model_id: Option<String>,
+        training_capture_profile: String,
+        custom_words_mode: String,
+        custom_word_adjusted_text: Option<String>,
+        review_status: TrainingReviewStatus,
+        expected_text: Option<String>,
+    ) -> Result<HistoryEntry> {
         let timestamp = Utc::now().timestamp();
         let title = self.format_timestamp_title(timestamp);
 
@@ -366,8 +481,8 @@ impl HistoryManager {
                 file_name, timestamp, saved, title, transcription_text, post_processed_text,
                 post_process_prompt, post_process_requested, training_candidate, review_status,
                 corrected_verbatim, reviewed_at, source_classification, transcription_model_id,
-                training_capture_profile, custom_words_mode, custom_word_adjusted_text
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                training_capture_profile, custom_words_mode, custom_word_adjusted_text, expected_text
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 &file_name,
                 timestamp,
@@ -378,11 +493,7 @@ impl HistoryManager {
                 &post_process_prompt,
                 post_process_requested,
                 training_candidate,
-                if training_candidate {
-                    TrainingReviewStatus::Pending.to_string()
-                } else {
-                    TrainingReviewStatus::NotRequested.to_string()
-                },
+                review_status.to_string(),
                 Option::<String>::None,
                 Option::<i64>::None,
                 &source_classification,
@@ -390,6 +501,7 @@ impl HistoryManager {
                 &training_capture_profile,
                 &custom_words_mode,
                 &custom_word_adjusted_text,
+                &expected_text,
             ],
         )?;
 
@@ -404,13 +516,10 @@ impl HistoryManager {
             post_process_prompt,
             post_process_requested,
             training_candidate,
-            review_status: if training_candidate {
-                TrainingReviewStatus::Pending
-            } else {
-                TrainingReviewStatus::NotRequested
-            },
+            review_status,
             corrected_verbatim: None,
             reviewed_at: None,
+            expected_text,
             source_classification,
             transcription_model_id,
             training_capture_profile,
@@ -499,7 +608,7 @@ impl HistoryManager {
 
         let entry = conn
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
@@ -562,6 +671,38 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    /// Update the review classification and saved training label for a candidate.
+    ///
+    /// Unlike the short-lived overlay actions, this editor may reopen a candidate
+    /// from any review status. The expected status is part of the atomic update so
+    /// a stale history dialog cannot overwrite a newer classification.
+    pub fn update_training_candidate_review(
+        &self,
+        id: i64,
+        expected_status: TrainingReviewStatus,
+        status: TrainingReviewStatus,
+        corrected_verbatim: Option<String>,
+    ) -> Result<HistoryEntry> {
+        let mut conn = self.get_connection()?;
+        let (entry, changed) = Self::update_training_candidate_review_with_conn(
+            &mut conn,
+            id,
+            expected_status,
+            status,
+            corrected_verbatim.as_deref(),
+        )?;
+        if changed {
+            if let Err(e) = (HistoryUpdatePayload::Updated {
+                entry: entry.clone(),
+            })
+            .emit(&self.app_handle)
+            {
+                error!("Failed to emit history-updated event: {}", e);
+            }
+        }
+        Ok(entry)
+    }
+
     /// A reviewer may deliberately retain the immutable direct output as its label.
     pub fn explicitly_confirm_training_candidate(&self, id: i64) -> Result<HistoryEntry> {
         let mut conn = self.get_connection()?;
@@ -601,6 +742,62 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    fn update_training_candidate_review_with_conn(
+        conn: &mut Connection,
+        id: i64,
+        expected_status: TrainingReviewStatus,
+        status: TrainingReviewStatus,
+        corrected_verbatim: Option<&str>,
+    ) -> Result<(HistoryEntry, bool)> {
+        if !matches!(
+            status,
+            TrainingReviewStatus::Corrected
+                | TrainingReviewStatus::ExplicitlyCorrect
+                | TrainingReviewStatus::TimeoutAssumedCorrect
+                | TrainingReviewStatus::Excluded
+        ) {
+            return Err(anyhow!("unsupported training review status: {}", status));
+        }
+        if status == TrainingReviewStatus::Corrected
+            && corrected_verbatim.is_none_or(|text| text.trim().is_empty())
+        {
+            return Err(anyhow!("corrected verbatim text must not be empty"));
+        }
+
+        let corrected_verbatim = if status == TrainingReviewStatus::Corrected {
+            corrected_verbatim
+        } else {
+            None
+        };
+        let transaction = conn.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE transcription_history
+             SET review_status = ?1, corrected_verbatim = ?2, reviewed_at = ?3
+             WHERE id = ?4 AND training_candidate = 1 AND review_status = ?5",
+            params![
+                status.to_string(),
+                corrected_verbatim,
+                Utc::now().timestamp(),
+                id,
+                expected_status.to_string()
+            ],
+        )?;
+        let entry = transaction
+            .query_row(
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
+                 FROM transcription_history WHERE id = ?1",
+                params![id],
+                Self::map_history_entry,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("History entry {} not found", id))?;
+        if !entry.training_candidate || entry.review_status == TrainingReviewStatus::NotRequested {
+            return Err(anyhow!("History entry {} is not a training candidate", id));
+        }
+        transaction.commit()?;
+        Ok((entry, changed > 0))
+    }
+
     fn transition_training_candidate_with_conn(
         conn: &mut Connection,
         id: i64,
@@ -618,7 +815,7 @@ impl HistoryManager {
             params![status, corrected_verbatim, Utc::now().timestamp(), id],
         )?;
         let entry = transaction.query_row(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history WHERE id = ?1",
             params![id], Self::map_history_entry,
         ).optional()?.ok_or_else(|| anyhow!("History entry {} not found", id))?;
@@ -639,7 +836,7 @@ impl HistoryManager {
         )?;
         let entry = transaction
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
@@ -804,7 +1001,7 @@ impl HistoryManager {
             (None, Some(_)) => " LIMIT ?1",
         };
         let sql = format!(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE {filter_sql}{cursor_sql} ORDER BY id DESC{limit_sql}"
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE {filter_sql}{cursor_sql} ORDER BY id DESC{limit_sql}"
         );
         let fetch_count = limit.map(|value| (value + 1) as i64);
         let mut statement = conn.prepare(&sql)?;
@@ -870,7 +1067,7 @@ impl HistoryManager {
         conn: &Connection,
         recordings_dir: &Path,
     ) -> Result<TrainingStorageSummary> {
-        let mut statement = conn.prepare("SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE training_candidate = 1")?;
+        let mut statement = conn.prepare("SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE training_candidate = 1")?;
         let entries = statement
             .query_map([], Self::map_history_entry)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -901,7 +1098,7 @@ impl HistoryManager {
                     summary.reviewed_count += 1;
                 }
                 TrainingReviewStatus::Excluded => summary.excluded_count += 1,
-                TrainingReviewStatus::NotRequested => {}
+                TrainingReviewStatus::Completed | TrainingReviewStatus::NotRequested => {}
             }
             match Self::valid_recording_path_in(recordings_dir, &entry.file_name)
                 .and_then(|path| Self::wav_info(&path))
@@ -946,7 +1143,7 @@ impl HistoryManager {
             "('corrected', 'explicitly_correct')"
         };
         let sql = format!(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE training_candidate = 1 AND training_capture_profile = 'assisted_train' AND review_status IN {statuses} ORDER BY id ASC"
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text FROM transcription_history WHERE training_candidate = 1 AND training_capture_profile = 'assisted_train' AND review_status IN {statuses} ORDER BY id ASC"
         );
         let mut statement = conn.prepare(&sql)?;
         let entries = statement
@@ -1066,7 +1263,7 @@ impl HistoryManager {
                 training_candidate,
                 review_status,
                 corrected_verbatim,
-                reviewed_at, source_classification, transcription_model_id,
+                reviewed_at, expected_text, source_classification, transcription_model_id,
                 training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history
              ORDER BY timestamp DESC
@@ -1098,7 +1295,7 @@ impl HistoryManager {
                 training_candidate,
                 review_status,
                 corrected_verbatim,
-                reviewed_at, source_classification, transcription_model_id,
+                reviewed_at, expected_text, source_classification, transcription_model_id,
                 training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history
              WHERE transcription_text != ''
@@ -1157,7 +1354,7 @@ impl HistoryManager {
                 training_candidate,
                 review_status,
                 corrected_verbatim,
-                reviewed_at, source_classification, transcription_model_id,
+                reviewed_at, expected_text, source_classification, transcription_model_id,
                 training_capture_profile, custom_words_mode, custom_word_adjusted_text
              FROM transcription_history
              WHERE id = ?1",
@@ -1230,14 +1427,15 @@ mod tests {
                 post_process_requested BOOLEAN NOT NULL DEFAULT 0,
                 training_candidate BOOLEAN NOT NULL DEFAULT 0,
                 review_status TEXT NOT NULL DEFAULT 'not_requested'
-                    CHECK (review_status IN ('not_requested', 'pending', 'timeout_assumed_correct', 'explicitly_correct', 'corrected', 'excluded')),
+                    CHECK (review_status IN ('not_requested', 'pending', 'timeout_assumed_correct', 'explicitly_correct', 'corrected', 'excluded', 'completed')),
                 corrected_verbatim TEXT,
                 reviewed_at INTEGER,
                 source_classification TEXT,
                 transcription_model_id TEXT,
                 training_capture_profile TEXT NOT NULL DEFAULT 'legacy_unclassified',
                 custom_words_mode TEXT NOT NULL DEFAULT 'unknown',
-                custom_word_adjusted_text TEXT
+                custom_word_adjusted_text TEXT,
+                expected_text TEXT
             );",
         )
         .expect("create transcription_history table");
@@ -1308,7 +1506,7 @@ mod tests {
 
         let entry = conn
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, training_candidate, review_status, corrected_verbatim, reviewed_at, expected_text, source_classification, transcription_model_id, training_capture_profile, custom_words_mode, custom_word_adjusted_text
                  FROM transcription_history WHERE file_name = 'legacy.wav'",
                 [],
                 HistoryManager::map_history_entry,
@@ -1321,12 +1519,94 @@ mod tests {
         assert_eq!(entry.review_status, TrainingReviewStatus::NotRequested);
         assert_eq!(entry.corrected_verbatim, None);
         assert_eq!(entry.reviewed_at, None);
+        assert_eq!(entry.expected_text, None);
         assert!(conn
             .execute(
                 "UPDATE transcription_history SET review_status = 'unsafe_state' WHERE id = ?1",
                 params![entry.id],
             )
             .is_err());
+    }
+
+    #[test]
+    fn custom_expected_text_maps_without_replacing_direct_output() {
+        let conn = setup_conn();
+        insert_entry(&conn, 100, "immutable direct output", None);
+        conn.execute(
+            "UPDATE transcription_history
+             SET training_candidate = 1,
+                 review_status = 'completed',
+                 expected_text = 'The expected sentence.'
+             WHERE id = 1",
+            [],
+        )
+        .expect("save custom reading provenance");
+
+        let entry = conn
+            .query_row(
+                "SELECT id, file_name, timestamp, saved, title, transcription_text,
+                        post_processed_text, post_process_prompt, post_process_requested,
+                        training_candidate, review_status, corrected_verbatim, reviewed_at,
+                        source_classification, transcription_model_id, training_capture_profile,
+                        custom_words_mode, custom_word_adjusted_text, expected_text
+                 FROM transcription_history WHERE id = 1",
+                [],
+                HistoryManager::map_history_entry,
+            )
+            .expect("read custom reading provenance");
+        assert_eq!(entry.transcription_text, "immutable direct output");
+        assert_eq!(
+            entry.expected_text.as_deref(),
+            Some("The expected sentence.")
+        );
+        assert_eq!(entry.review_status, TrainingReviewStatus::Completed);
+    }
+
+    #[test]
+    fn custom_reading_records_are_excluded_from_assisted_export() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let recordings = temp.path().join("recordings");
+        let exports = temp.path().join("exports");
+        fs::create_dir(&recordings).expect("recordings");
+        let conn = setup_conn();
+        let assisted = insert_training_entry(
+            &conn,
+            "assisted.wav",
+            "assisted output",
+            "explicitly_correct",
+            None,
+        );
+        let custom = insert_training_entry(
+            &conn,
+            "custom.wav",
+            "custom raw output",
+            "explicitly_correct",
+            None,
+        );
+        conn.execute(
+            "UPDATE transcription_history
+             SET training_capture_profile = 'custom_reading',
+                 expected_text = 'Expected custom sentence'
+             WHERE id = ?1",
+            params![custom],
+        )
+        .expect("mark custom reading profile");
+        write_wav(&recordings.join("assisted.wav"));
+        write_wav(&recordings.join("custom.wav"));
+
+        let summary =
+            HistoryManager::export_training_dataset_with(&conn, &recordings, &exports, true)
+                .expect("export assisted records");
+        assert_eq!(summary.exported_count, 1);
+        let records: Vec<serde_json::Value> = serde_json::from_slice(
+            &fs::read(Path::new(&summary.output_path).join("records.json"))
+                .expect("read export records"),
+        )
+        .expect("parse export records");
+        assert_eq!(records[0]["history_id"], assisted);
+        assert!(records
+            .iter()
+            .all(|record| { record["training_capture_profile"] != "custom_reading" }));
     }
 
     #[test]
@@ -1390,6 +1670,182 @@ mod tests {
         .expect("read stale correction");
         assert!(!changed);
         assert_eq!(stale.corrected_verbatim.as_deref(), Some("what was spoken"));
+    }
+
+    #[test]
+    fn previously_reviewed_candidate_can_be_edited_without_replacing_direct_output() {
+        let mut conn = setup_conn();
+        insert_entry(&conn, 100, "immutable direct output", None);
+        conn.execute(
+            "UPDATE transcription_history
+             SET training_candidate = 1,
+                 review_status = 'corrected',
+                 corrected_verbatim = 'old saved label',
+                 reviewed_at = 7
+             WHERE id = 1",
+            [],
+        )
+        .expect("mark reviewed candidate");
+
+        let (entry, changed) = HistoryManager::update_training_candidate_review_with_conn(
+            &mut conn,
+            1,
+            TrainingReviewStatus::Corrected,
+            TrainingReviewStatus::Corrected,
+            Some("new saved label"),
+        )
+        .expect("edit reviewed candidate");
+
+        assert!(changed);
+        assert_eq!(entry.transcription_text, "immutable direct output");
+        assert_eq!(entry.review_status, TrainingReviewStatus::Corrected);
+        assert_eq!(entry.corrected_verbatim.as_deref(), Some("new saved label"));
+    }
+
+    #[test]
+    fn review_editor_supports_terminal_classifications_and_clears_non_corrected_labels() {
+        let mut conn = setup_conn();
+        insert_entry(&conn, 100, "immutable direct output", None);
+        conn.execute(
+            "UPDATE transcription_history
+             SET training_candidate = 1,
+                 review_status = 'pending',
+                 corrected_verbatim = NULL,
+                 reviewed_at = NULL
+             WHERE id = 1",
+            [],
+        )
+        .expect("mark pending candidate");
+
+        let (explicit, changed) = HistoryManager::update_training_candidate_review_with_conn(
+            &mut conn,
+            1,
+            TrainingReviewStatus::Pending,
+            TrainingReviewStatus::ExplicitlyCorrect,
+            Some("must be cleared for direct label"),
+        )
+        .expect("reclassify as explicitly correct");
+        assert!(changed);
+        assert_eq!(
+            explicit.review_status,
+            TrainingReviewStatus::ExplicitlyCorrect
+        );
+        assert_eq!(explicit.transcription_text, "immutable direct output");
+        assert_eq!(explicit.corrected_verbatim, None);
+
+        let (timeout, changed) = HistoryManager::update_training_candidate_review_with_conn(
+            &mut conn,
+            1,
+            TrainingReviewStatus::ExplicitlyCorrect,
+            TrainingReviewStatus::TimeoutAssumedCorrect,
+            None,
+        )
+        .expect("reclassify as timeout assumed correct");
+        assert!(changed);
+        assert_eq!(
+            timeout.review_status,
+            TrainingReviewStatus::TimeoutAssumedCorrect
+        );
+        assert_eq!(timeout.corrected_verbatim, None);
+
+        let (excluded, changed) = HistoryManager::update_training_candidate_review_with_conn(
+            &mut conn,
+            1,
+            TrainingReviewStatus::TimeoutAssumedCorrect,
+            TrainingReviewStatus::Excluded,
+            None,
+        )
+        .expect("reclassify as excluded");
+        assert!(changed);
+        assert_eq!(excluded.review_status, TrainingReviewStatus::Excluded);
+        assert_eq!(excluded.corrected_verbatim, None);
+
+        let (corrected, changed) = HistoryManager::update_training_candidate_review_with_conn(
+            &mut conn,
+            1,
+            TrainingReviewStatus::Excluded,
+            TrainingReviewStatus::Corrected,
+            Some("final saved label"),
+        )
+        .expect("reopen excluded candidate as corrected");
+        assert!(changed);
+        assert_eq!(corrected.review_status, TrainingReviewStatus::Corrected);
+        assert_eq!(
+            corrected.corrected_verbatim.as_deref(),
+            Some("final saved label")
+        );
+        assert_eq!(corrected.transcription_text, "immutable direct output");
+    }
+
+    #[test]
+    fn review_editor_rejects_blank_corrected_label_without_mutating_candidate() {
+        let mut conn = setup_conn();
+        insert_entry(&conn, 100, "immutable direct output", None);
+        conn.execute(
+            "UPDATE transcription_history
+             SET training_candidate = 1,
+                 review_status = 'explicitly_correct',
+                 corrected_verbatim = NULL,
+                 reviewed_at = 7
+             WHERE id = 1",
+            [],
+        )
+        .expect("mark reviewed candidate");
+
+        let error = HistoryManager::update_training_candidate_review_with_conn(
+            &mut conn,
+            1,
+            TrainingReviewStatus::ExplicitlyCorrect,
+            TrainingReviewStatus::Corrected,
+            Some(" \t\n"),
+        )
+        .expect_err("blank corrected label must be rejected");
+        assert!(error.to_string().contains("must not be empty"));
+
+        let (status, label, direct): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT review_status, corrected_verbatim, transcription_text
+                 FROM transcription_history WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read unchanged candidate");
+        assert_eq!(status, "explicitly_correct");
+        assert_eq!(label, None);
+        assert_eq!(direct, "immutable direct output");
+    }
+
+    #[test]
+    fn stale_history_action_does_not_overwrite_a_newer_review_status() {
+        let mut conn = setup_conn();
+        insert_entry(&conn, 100, "immutable direct output", None);
+        conn.execute(
+            "UPDATE transcription_history
+             SET training_candidate = 1,
+                 review_status = 'corrected',
+                 corrected_verbatim = 'newer saved label',
+                 reviewed_at = 9
+             WHERE id = 1",
+            [],
+        )
+        .expect("mark candidate with newer review");
+
+        let (entry, changed) = HistoryManager::update_training_candidate_review_with_conn(
+            &mut conn,
+            1,
+            TrainingReviewStatus::Pending,
+            TrainingReviewStatus::TimeoutAssumedCorrect,
+            None,
+        )
+        .expect("read stale history action");
+
+        assert!(!changed);
+        assert_eq!(entry.review_status, TrainingReviewStatus::Corrected);
+        assert_eq!(
+            entry.corrected_verbatim.as_deref(),
+            Some("newer saved label")
+        );
+        assert_eq!(entry.transcription_text, "immutable direct output");
     }
 
     #[test]

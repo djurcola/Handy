@@ -157,6 +157,38 @@
   font-size: 14px;
   line-height: 1.45;
 }
+.review-edit-label {
+  color: var(--s-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.review-editor {
+  width: 100%;
+  min-height: 104px;
+  max-height: 178px;
+  box-sizing: border-box;
+  resize: vertical;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 9px 10px;
+  border: 1px solid var(--s-border);
+  border-radius: 10px;
+  outline: none;
+  color: var(--color-text);
+  background: var(--s-hair);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.review-editor:focus {
+  border-color: var(--s-accent);
+}
+.review-error {
+  margin: -4px 0 0;
+  color: var(--s-danger, #d45d5d);
+  font-size: 12px;
+}
 .review-player {
   width: 100%;
 }
@@ -164,9 +196,11 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+  flex-wrap: wrap;
 }
 .review-adjust,
-.review-confirm {
+.review-confirm,
+.review-exclude {
   border: 0;
   border-radius: 8px;
   padding: 6px 12px;
@@ -177,7 +211,8 @@
   font-size: 13px;
 }
 .review-adjust:hover,
-.review-confirm:hover {
+.review-confirm:hover,
+.review-exclude:hover {
   background: color-mix(in srgb, var(--s-accent) 20%, transparent);
 }
 .review-confirm {
@@ -186,6 +221,15 @@
 }
 .review-confirm:hover {
   background: color-mix(in srgb, var(--s-accent) 84%, var(--color-text));
+}
+.review-exclude {
+  color: var(--s-muted);
+}
+.review-adjust:disabled,
+.review-confirm:disabled,
+.review-exclude:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 /* Compact pill: fade the whole container in/out (the pill itself never pops or

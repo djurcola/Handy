@@ -269,6 +269,23 @@
           "title": "Review Duration",
           "description": "How long a future review notification remains visible (1–30 seconds).",
           "seconds": "seconds"
+        },
+        "customReading": {
+          "title": "Custom Reading",
+          "description": "Load sentences and read them aloud one at a time. The normal recording shortcut captures raw model output without cleanup, paste, or review popups.",
+          "inputLabel": "Custom reading sentences",
+          "placeholder": "One sentence per line",
+          "importFile": "Import .txt file",
+          "saveList": "Save list",
+          "normalizedCount": "{{count}} normalized sentences",
+          "currentSentence": "Current expected sentence",
+          "complete": "Session complete",
+          "progress": "Sentence {{current}} of {{total}} · Captured {{captured}}",
+          "start": "Start",
+          "skip": "Skip / Next",
+          "stop": "Stop",
+          "lastSuccess": "Last capture",
+          "lastFailure": "Last capture failed"
         }
       },
       "experimentalToggle": {
@@ -467,14 +484,18 @@
       "transcriptionFailed": "Transcription failed. You can re-transcribe using the retry icon.",
       "review": "Review/Adjust training correction",
       "correctionTitle": "Review training correction",
-      "correctionDescription": "Enter the text as it was spoken. Saving changes only this training record; the delivered dictation is not changed.",
+      "correctionDescription": "Edit the training label or classification. The direct model output is immutable; changes affect only this training record.",
       "modelOutput": "Original model output (immutable)",
-      "correctionLabel": "What was spoken",
-      "saveCorrection": "Save correction",
+      "postProcessedOutput": "Post-processed output",
+      "expectedText": "Expected text",
+      "correctionLabel": "Training label",
+      "saveCorrection": "Save as corrected",
       "confirmCorrect": "Confirm model output",
+      "assumeCorrect": "Assume correct",
       "exclude": "Exclude",
       "cancel": "Cancel",
-      "correctionSaveError": "Could not save the training correction. Please try again.",
+      "correctionRequired": "A corrected training label cannot be blank.",
+      "correctionSaveError": "Could not save the training review. Please try again.",
       "correctionUnavailable": "This training candidate is no longer available for review.",
       "filter": {
         "all": "All",
@@ -487,6 +508,7 @@
         "explicitly_correct": "Confirmed correct",
         "corrected": "Corrected",
         "excluded": "Excluded",
+        "completed": "Captured",
         "not_requested": "Not requested"
       },
       "trainingStatusSummary": "Reviewed {{reviewed}} · Assumed correct {{assumedCorrect}} · Corrected {{corrected}} · Excluded {{excluded}} · Pending {{pending}}",
@@ -720,8 +742,15 @@
     "review": {
       "modelOutput": "Model output before cleanup",
       "expiresIn": "Expires in {{seconds}}s",
+      "trainingLabel": "Training label",
+      "edit": "Edit",
       "adjust": "Adjust",
-      "confirmCorrect": "Confirm correct"
+      "save": "Save",
+      "cancel": "Cancel",
+      "exclude": "Exclude",
+      "confirmCorrect": "Confirm correct",
+      "correctionRequired": "Enter a non-empty training label.",
+      "actionFailed": "This training review could not be completed. No status change was assumed."
     }
   },
   "secureInput": {

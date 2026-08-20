@@ -43,6 +43,47 @@ pub fn get_default_settings() -> Result<AppSettings, String> {
 
 #[tauri::command]
 #[specta::specta]
+pub fn get_custom_reading_state(
+    app: AppHandle,
+) -> Result<crate::custom_reading::CustomReadingSessionState, String> {
+    crate::custom_reading::get_state(&app).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_custom_reading_text(
+    app: AppHandle,
+    input: String,
+) -> Result<crate::custom_reading::CustomReadingSessionState, String> {
+    crate::custom_reading::set_text(&app, &input).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn start_custom_reading_session(
+    app: AppHandle,
+) -> Result<crate::custom_reading::CustomReadingSessionState, String> {
+    crate::custom_reading::start(&app).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn skip_custom_reading_sentence(
+    app: AppHandle,
+) -> Result<crate::custom_reading::CustomReadingSessionState, String> {
+    crate::custom_reading::skip(&app).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn stop_custom_reading_session(
+    app: AppHandle,
+) -> Result<crate::custom_reading::CustomReadingSessionState, String> {
+    crate::custom_reading::stop(&app).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn get_log_dir_path(app: AppHandle) -> Result<String, String> {
     let log_dir = crate::portable::app_log_dir(&app)
         .map_err(|e| format!("Failed to get log directory: {}", e))?;

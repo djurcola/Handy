@@ -58,6 +58,16 @@ struct TranscribeAction {
     post_process: bool,
 }
 
+struct CustomCaptureGuard(Option<crate::custom_reading::CaptureReservation>);
+
+impl Drop for CustomCaptureGuard {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.0.as_ref() {
+            crate::custom_reading::release_capture(reservation);
+        }
+    }
+}
+
 /// Field name for structured output JSON schema
 const TRANSCRIPTION_FIELD: &str = "transcription";
 
@@ -470,6 +480,17 @@ impl ShortcutAction for TranscribeAction {
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
 
+        // Reserve the current custom-reading sentence before audio capture so a
+        // concurrent shortcut cannot complete the same sentence twice. An
+        // inactive session returns None and follows the ordinary path unchanged.
+        let custom_capture_reserved = match crate::custom_reading::reserve_capture(app) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                error!("Unable to start custom reading capture: {}", error);
+                return;
+            }
+        };
+
         // Load model in the background
         let tm = app.state::<Arc<TranscriptionManager>>();
         let rm = app.state::<Arc<AudioRecordingManager>>();
@@ -600,6 +621,9 @@ impl ShortcutAction for TranscribeAction {
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
         } else {
+            if let Some(reservation) = custom_capture_reserved.as_ref() {
+                crate::custom_reading::release_capture(reservation);
+            }
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
             tm.cancel_stream();
@@ -673,10 +697,12 @@ impl ShortcutAction for TranscribeAction {
         let training_settings = get_settings(app);
         let training_profile = training_settings.training_capture_profile;
         let training_mode_enabled_at_stop = training_settings.training_mode_enabled;
+        let custom_capture = crate::custom_reading::current_reservation();
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone());
+            let _custom_capture_guard = CustomCaptureGuard(custom_capture.clone());
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
@@ -699,6 +725,13 @@ impl ShortcutAction for TranscribeAction {
                 }
 
                 if samples.is_empty() {
+                    if let Some(reservation) = custom_capture.as_ref() {
+                        crate::custom_reading::emit_capture_failed(
+                            &ah,
+                            reservation,
+                            crate::custom_reading::CustomReadingCaptureError::AudioPersistence,
+                        );
+                    }
                     debug!("Recording produced no audio samples; skipping persistence");
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
@@ -722,7 +755,17 @@ impl ShortcutAction for TranscribeAction {
                     let transcription_time = Instant::now();
                     // Training captures use the batch seam so the persisted raw
                     // engine text and provenance are from one policy-controlled run.
-                    let transcription_result = if training_mode_enabled_at_stop {
+                    let transcription_result = if custom_capture.is_some() {
+                        // Custom reading always uses direct engine output and a
+                        // batch run; it never uses the live stream's filtered text.
+                        tm.cancel_stream();
+                        tm.transcribe_with_capture_policy(
+                            samples,
+                            CapturePolicy {
+                                profile: TrainingCaptureProfile::UnassistedHeldOut,
+                            },
+                        )
+                    } else if training_mode_enabled_at_stop {
                         tm.cancel_stream();
                         tm.transcribe_with_capture_policy(
                             samples,
@@ -787,6 +830,80 @@ impl ShortcutAction for TranscribeAction {
                             );
                             let raw_transcription = transcription.engine_output;
                             let operational_transcription = transcription.operational_text;
+
+                            if let Some(reservation) = custom_capture.as_ref() {
+                                if raw_transcription.trim().is_empty() {
+                                    crate::custom_reading::emit_capture_failed(
+                                        &ah,
+                                        reservation,
+                                        crate::custom_reading::CustomReadingCaptureError::EmptyTranscription,
+                                    );
+                                    utils::hide_recording_overlay(&ah);
+                                    change_tray_icon(&ah, TrayIconState::Idle);
+                                    return;
+                                }
+                                if !wav_saved {
+                                    crate::custom_reading::emit_capture_failed(
+                                        &ah,
+                                        reservation,
+                                        crate::custom_reading::CustomReadingCaptureError::AudioPersistence,
+                                    );
+                                    utils::hide_recording_overlay(&ah);
+                                    change_tray_icon(&ah, TrayIconState::Idle);
+                                    return;
+                                }
+
+                                let history_entry = hm.save_custom_reading_entry(
+                                    file_name,
+                                    raw_transcription.clone(),
+                                    Some("shortcut".to_string()),
+                                    tm.get_current_model(),
+                                    reservation.expected_text.clone(),
+                                    transcription.custom_words_mode,
+                                    transcription.custom_word_adjusted_text,
+                                );
+                                match history_entry {
+                                    Ok(entry) => {
+                                        match crate::custom_reading::complete_reserved_capture(
+                                            &ah,
+                                            reservation,
+                                        ) {
+                                            Ok(state) => {
+                                                crate::custom_reading::emit_capture_completed(
+                                                    &ah,
+                                                    reservation,
+                                                    entry.id,
+                                                    raw_transcription,
+                                                    &state,
+                                                );
+                                            }
+                                            Err(error) => {
+                                                error!(
+                                                    "Failed to advance custom reading session: {}",
+                                                    error
+                                                );
+                                                crate::custom_reading::emit_capture_failed(
+                                                    &ah,
+                                                    reservation,
+                                                    crate::custom_reading::CustomReadingCaptureError::SessionState,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        error!("Failed to save custom reading history: {}", error);
+                                        crate::custom_reading::emit_capture_failed(
+                                            &ah,
+                                            reservation,
+                                            crate::custom_reading::CustomReadingCaptureError::HistoryPersistence,
+                                        );
+                                    }
+                                }
+                                utils::hide_recording_overlay(&ah);
+                                change_tray_icon(&ah, TrayIconState::Idle);
+                                return;
+                            }
+
                             let capture_is_held_out = training_mode_enabled_at_stop
                                 && training_profile == TrainingCaptureProfile::UnassistedHeldOut;
 
@@ -936,6 +1053,18 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
+                            if let Some(reservation) = custom_capture.as_ref() {
+                                error!("Custom reading transcription failed: {}", err);
+                                crate::custom_reading::emit_capture_failed(
+                                    &ah,
+                                    reservation,
+                                    crate::custom_reading::CustomReadingCaptureError::Transcription,
+                                );
+                                utils::hide_recording_overlay(&ah);
+                                change_tray_icon(&ah, TrayIconState::Idle);
+                                return;
+                            }
+
                             error!("Transcription failed: {}", err);
                             // Surface the failure to the UI (toast). The full
                             // message is also in handy.log via the line above.
@@ -964,6 +1093,13 @@ impl ShortcutAction for TranscribeAction {
                     }
                 }
             } else {
+                if let Some(reservation) = custom_capture.as_ref() {
+                    crate::custom_reading::emit_capture_failed(
+                        &ah,
+                        reservation,
+                        crate::custom_reading::CustomReadingCaptureError::AudioPersistence,
+                    );
+                }
                 debug!("No samples retrieved from recording stop");
                 // Tear down any streaming worker so its channel doesn't leak.
                 tm.cancel_stream();

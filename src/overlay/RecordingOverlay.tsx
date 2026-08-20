@@ -23,14 +23,8 @@ import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { useOsType } from "@/hooks/useOsType";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 import { AudioPlayer } from "@/components/ui/AudioPlayer";
-import { explicitlyConfirmReview } from "./trainingReview";
-
 type OverlayState =
-  | "recording"
-  | "streaming"
-  | "transcribing"
-  | "processing"
-  | "review";
+  "recording" | "streaming" | "transcribing" | "processing" | "review";
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
@@ -64,12 +58,16 @@ const RecordingOverlay: React.FC = () => {
   const [review, setReview] = useState<TrainingReviewPayload | null>(null);
   const [reviewSecondsRemaining, setReviewSecondsRemaining] = useState(0);
   const [reviewPaused, setReviewPaused] = useState(false);
+  const [reviewEditing, setReviewEditing] = useState(false);
+  const [reviewEditText, setReviewEditText] = useState("");
+  const [reviewActionError, setReviewActionError] = useState(false);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
   // user is at the bottom; if they scroll up to read history, auto-follow pauses
   // until they scroll back down.
   const capRef = useRef<HTMLDivElement>(null);
+  const reviewEditorRef = useRef<HTMLTextAreaElement>(null);
   const pinnedRef = useRef(true);
   const reviewTimeoutRequestedRef = useRef(false);
   const reviewActionRequestedRef = useRef(false);
@@ -124,18 +122,23 @@ const RecordingOverlay: React.FC = () => {
         setCaptureReady(false);
       });
 
-      const unlistenReview = await events.trainingReviewPayload.listen((event) => {
-        const payload: TrainingReviewPayload = event.payload;
-        ++overlayStateGenerationRef.current;
-        reviewTimeoutRequestedRef.current = false;
-        reviewActionRequestedRef.current = false;
-        reviewEntryIdRef.current = payload.history_entry_id;
-        setReview(payload);
-        setReviewSecondsRemaining(payload.training_review_duration_seconds);
-        setReviewPaused(false);
-        setState("review");
-        setIsVisible(true);
-      });
+      const unlistenReview = await events.trainingReviewPayload.listen(
+        (event) => {
+          const payload: TrainingReviewPayload = event.payload;
+          ++overlayStateGenerationRef.current;
+          reviewTimeoutRequestedRef.current = false;
+          reviewActionRequestedRef.current = false;
+          reviewEntryIdRef.current = payload.history_entry_id;
+          setReview(payload);
+          setReviewSecondsRemaining(payload.training_review_duration_seconds);
+          setReviewPaused(false);
+          setReviewEditing(false);
+          setReviewEditText(payload.transcription_text);
+          setReviewActionError(false);
+          setState("review");
+          setIsVisible(true);
+        },
+      );
 
       const unlistenReady = await listen("recording-ready", () => {
         setElapsed(0);
@@ -188,44 +191,155 @@ const RecordingOverlay: React.FC = () => {
     reviewTimeoutRequestedRef.current = true;
     reviewEntryIdRef.current = null;
     setReviewPaused(true);
+    setReviewEditing(false);
+    setReviewActionError(false);
     setReview(null);
     setIsVisible(false);
     // This is the same non-focusable overlay webview; hiding it locally avoids
-    // introducing an activating window or a second backend action for Adjust.
-    void getCurrentWebviewWindow().hide().catch(() => {});
+    // introducing an activating window or a second backend action.
+    void getCurrentWebviewWindow()
+      .hide()
+      .catch(() => {});
   }, []);
 
-  const requestCorrection = useCallback(async () => {
-    if (!review || reviewActionRequestedRef.current) return;
+  const enterReviewEdit = useCallback(() => {
+    if (
+      !review ||
+      reviewEntryIdRef.current !== review.history_entry_id ||
+      reviewActionRequestedRef.current ||
+      reviewTimeoutRequestedRef.current
+    ) {
+      return;
+    }
+    setReviewActionError(false);
+    setReviewEditText(review.transcription_text);
+    setReviewEditing(true);
+    setReviewPaused(true);
+  }, [review]);
+
+  useEffect(() => {
+    if (!reviewEditing) return;
+    reviewEditorRef.current?.focus();
+  }, [reviewEditing]);
+
+  const saveReviewCorrection = useCallback(async () => {
+    if (
+      !review ||
+      reviewEntryIdRef.current !== review.history_entry_id ||
+      reviewActionRequestedRef.current ||
+      reviewTimeoutRequestedRef.current
+    ) {
+      return;
+    }
+    if (!reviewEditText.trim()) {
+      setReviewActionError(true);
+      setReviewPaused(true);
+      return;
+    }
+
+    const entryId = review.history_entry_id;
     reviewActionRequestedRef.current = true;
     setReviewPaused(true);
+    setReviewActionError(false);
     try {
-      const result = await commands.requestTrainingCorrection(review.history_entry_id);
-      if (result.status !== "ok") throw new Error(String(result.error));
-      dismissReview(review.history_entry_id);
+      const result = await commands.saveTrainingCorrection(
+        entryId,
+        reviewEditText,
+      );
+      if (
+        result.status !== "ok" ||
+        result.data.review_status !== "corrected" ||
+        result.data.corrected_verbatim !== reviewEditText ||
+        result.data.transcription_text !== review.transcription_text
+      ) {
+        throw new Error("Training correction was not persisted");
+      }
+      dismissReview(entryId);
     } catch (error) {
-      console.error("Failed to open training correction:", error);
-      // Keep the card and its pending provenance visible; do not infer a status.
-      reviewActionRequestedRef.current = false;
-      setReviewPaused(false);
+      console.error("Failed to save training correction:", error);
+      // Keep the card and its direct provenance visible; never infer success
+      // from a command failure or a stale result.
+      if (reviewEntryIdRef.current === entryId) {
+        reviewActionRequestedRef.current = false;
+        setReviewActionError(true);
+        setReviewPaused(true);
+      }
+    }
+  }, [dismissReview, review, reviewEditText]);
+
+  const excludeReview = useCallback(async () => {
+    if (
+      !review ||
+      reviewEntryIdRef.current !== review.history_entry_id ||
+      reviewActionRequestedRef.current ||
+      reviewTimeoutRequestedRef.current
+    ) {
+      return;
+    }
+
+    const entryId = review.history_entry_id;
+    reviewActionRequestedRef.current = true;
+    setReviewPaused(true);
+    setReviewActionError(false);
+    try {
+      const result = await commands.excludeTrainingCandidate(entryId);
+      if (
+        result.status !== "ok" ||
+        result.data.review_status !== "excluded" ||
+        result.data.transcription_text !== review.transcription_text
+      ) {
+        throw new Error("Training exclusion was not persisted");
+      }
+      dismissReview(entryId);
+    } catch (error) {
+      console.error("Failed to exclude training candidate:", error);
+      if (reviewEntryIdRef.current === entryId) {
+        reviewActionRequestedRef.current = false;
+        setReviewActionError(true);
+        setReviewPaused(true);
+      }
     }
   }, [dismissReview, review]);
 
+  const cancelReviewEdit = useCallback(() => {
+    if (!review) return;
+    setReviewEditText(review.transcription_text);
+    setReviewEditing(false);
+    setReviewActionError(false);
+    setReviewPaused(false);
+  }, [review]);
+
   const confirmReview = useCallback(async () => {
-    if (!review || reviewActionRequestedRef.current) return;
+    if (
+      !review ||
+      reviewEntryIdRef.current !== review.history_entry_id ||
+      reviewActionRequestedRef.current ||
+      reviewTimeoutRequestedRef.current
+    ) {
+      return;
+    }
+
+    const entryId = review.history_entry_id;
     reviewActionRequestedRef.current = true;
     setReviewPaused(true);
+    setReviewActionError(false);
     try {
-      await explicitlyConfirmReview(
-        review.history_entry_id,
-        commands.explicitlyConfirmTrainingCandidate,
-      );
-      dismissReview(review.history_entry_id);
+      const result = await commands.explicitlyConfirmTrainingCandidate(entryId);
+      if (
+        result.status !== "ok" ||
+        result.data.review_status !== "explicitly_correct" ||
+        result.data.transcription_text !== review.transcription_text
+      ) {
+        throw new Error("Training confirmation was not persisted");
+      }
+      dismissReview(entryId);
     } catch (error) {
       console.error("Failed to confirm training review:", error);
-      // Keep the card and its pending provenance visible; do not infer a status.
-      reviewActionRequestedRef.current = false;
-      setReviewPaused(false);
+      if (reviewEntryIdRef.current === entryId) {
+        reviewActionRequestedRef.current = false;
+        setReviewActionError(true);
+        setReviewPaused(true);
+      }
     }
   }, [dismissReview, review]);
 
@@ -367,12 +481,17 @@ const RecordingOverlay: React.FC = () => {
 
   // ---- Training review: non-activating, short-lived direct-model provenance ----
   if (state === "review" && review) {
+    const actionInFlight = reviewActionRequestedRef.current;
     return (
       <div dir={direction} className={`ov-stage ${position} review-stage`}>
         <section
           className="review-card"
           onPointerEnter={() => setReviewPaused(true)}
-          onPointerLeave={() => setReviewPaused(false)}
+          onPointerLeave={() => {
+            if (!reviewEditing && !reviewActionRequestedRef.current) {
+              setReviewPaused(false);
+            }
+          }}
           onPointerDown={() => setReviewPaused(true)}
         >
           <div className="review-heading">
@@ -383,14 +502,86 @@ const RecordingOverlay: React.FC = () => {
               })}
             </span>
           </div>
-          <div className="review-text">{review.transcription_text}</div>
-          <AudioPlayer onLoadRequest={getReviewAudioUrl} className="review-player" />
+          {reviewEditing ? (
+            <>
+              <label
+                className="review-edit-label"
+                htmlFor="overlay-training-label"
+              >
+                {t("overlay.review.trainingLabel")}
+              </label>
+              <textarea
+                ref={reviewEditorRef}
+                id="overlay-training-label"
+                className="review-editor"
+                aria-label={t("overlay.review.trainingLabel")}
+                value={reviewEditText}
+                disabled={actionInFlight}
+                onChange={(event) => {
+                  setReviewEditText(event.target.value);
+                  setReviewActionError(false);
+                }}
+              />
+              {reviewActionError && (
+                <p className="review-error">
+                  {reviewEditText.trim()
+                    ? t("overlay.review.actionFailed")
+                    : t("overlay.review.correctionRequired")}
+                </p>
+              )}
+            </>
+          ) : (
+            <div className="review-text">{review.transcription_text}</div>
+          )}
+          {!reviewEditing && reviewActionError && (
+            <p className="review-error">{t("overlay.review.actionFailed")}</p>
+          )}
+          <AudioPlayer
+            onLoadRequest={getReviewAudioUrl}
+            className="review-player"
+          />
           <div className="review-actions">
-            <button className="review-adjust" onClick={() => void requestCorrection()}>
-              {t("overlay.review.adjust")}
-            </button>
-            <button className="review-confirm" onClick={() => void confirmReview()}>
-              {t("overlay.review.confirmCorrect")}
+            {reviewEditing ? (
+              <>
+                <button
+                  className="review-adjust"
+                  disabled={actionInFlight}
+                  onClick={cancelReviewEdit}
+                >
+                  {t("overlay.review.cancel")}
+                </button>
+                <button
+                  className="review-confirm"
+                  disabled={actionInFlight}
+                  onClick={() => void saveReviewCorrection()}
+                >
+                  {t("overlay.review.save")}
+                </button>
+              </>
+            ) : (
+              <button
+                className="review-adjust"
+                disabled={actionInFlight}
+                onClick={enterReviewEdit}
+              >
+                {t("overlay.review.edit")}
+              </button>
+            )}
+            {!reviewEditing && (
+              <button
+                className="review-confirm"
+                disabled={actionInFlight}
+                onClick={() => void confirmReview()}
+              >
+                {t("overlay.review.confirmCorrect")}
+              </button>
+            )}
+            <button
+              className="review-exclude"
+              disabled={actionInFlight}
+              onClick={() => void excludeReview()}
+            >
+              {t("overlay.review.exclude")}
             </button>
           </div>
         </section>

@@ -427,6 +427,14 @@ pub struct AppSettings {
         deserialize_with = "deserialize_training_review_duration_seconds"
     )]
     pub training_review_duration_seconds: u64,
+    #[serde(default)]
+    pub custom_reading_sentences: Vec<String>,
+    #[serde(default)]
+    pub custom_reading_current_index: usize,
+    #[serde(default)]
+    pub custom_reading_captured_count: usize,
+    #[serde(default)]
+    pub custom_reading_session_active: bool,
     #[serde(default = "default_recording_retention_period")]
     pub recording_retention_period: RecordingRetentionPeriod,
     #[serde(default)]
@@ -935,6 +943,10 @@ pub fn get_default_settings() -> AppSettings {
         training_mode_enabled: false,
         training_capture_profile: TrainingCaptureProfile::AssistedTrain,
         training_review_duration_seconds: default_training_review_duration_seconds(),
+        custom_reading_sentences: Vec::new(),
+        custom_reading_current_index: 0,
+        custom_reading_captured_count: 0,
+        custom_reading_session_active: false,
         recording_retention_period: default_recording_retention_period(),
         paste_method: PasteMethod::default(),
         clipboard_handling: ClipboardHandling::default(),
@@ -1221,6 +1233,33 @@ mod tests {
         assert_eq!(settings.training_review_duration_seconds, 5);
         assert!(!get_default_settings().training_mode_enabled);
         assert_eq!(get_default_settings().training_review_duration_seconds, 5);
+    }
+
+    #[test]
+    fn custom_reading_settings_preserve_list_index_and_active_state() {
+        let stored = serde_json::json!({
+            "custom_reading_sentences": ["First", "Second"],
+            "custom_reading_current_index": 1,
+            "custom_reading_captured_count": 1,
+            "custom_reading_session_active": true
+        });
+        let settings: AppSettings =
+            serde_json::from_value(stored).expect("custom reading settings should parse");
+
+        assert_eq!(
+            settings.custom_reading_sentences,
+            vec!["First".to_string(), "Second".to_string()]
+        );
+        assert_eq!(settings.custom_reading_current_index, 1);
+        assert_eq!(settings.custom_reading_captured_count, 1);
+        assert!(settings.custom_reading_session_active);
+
+        let restored: AppSettings = serde_json::from_value(
+            serde_json::to_value(settings).expect("serialize custom reading settings"),
+        )
+        .expect("restore custom reading settings");
+        assert_eq!(restored.custom_reading_current_index, 1);
+        assert!(restored.custom_reading_session_active);
     }
 
     #[test]

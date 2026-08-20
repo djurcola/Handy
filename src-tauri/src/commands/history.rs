@@ -191,6 +191,24 @@ pub async fn save_training_correction(
         .map_err(|e| e.to_string())
 }
 
+/// Atomically update a training candidate's review classification and label.
+/// The expected status prevents a stale history editor from overwriting a newer
+/// review action. Direct model output is never accepted as an update field.
+#[tauri::command]
+#[specta::specta]
+pub async fn update_training_candidate_review(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    expected_status: TrainingReviewStatus,
+    status: TrainingReviewStatus,
+    corrected_verbatim: Option<String>,
+) -> Result<HistoryEntry, String> {
+    history_manager
+        .update_training_candidate_review(id, expected_status, status, corrected_verbatim)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn explicitly_confirm_training_candidate(

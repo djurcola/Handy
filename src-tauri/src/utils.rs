@@ -79,7 +79,11 @@ pub fn cancel_current_operation(app: &AppHandle) {
     // Unregister the cancel shortcut asynchronously
     shortcut::unregister_cancel_shortcut(app);
 
-    // Cancel any ongoing recording
+    // Cancel any ongoing recording. A custom-reading reservation must be
+    // released as well so a cancelled capture cannot block the next sentence.
+    if let Some(reservation) = crate::custom_reading::current_reservation() {
+        crate::custom_reading::release_capture(&reservation);
+    }
     let audio_manager = app.state::<Arc<AudioRecordingManager>>();
     let recording_was_active = audio_manager.is_recording();
     audio_manager.cancel_recording();

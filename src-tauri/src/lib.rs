@@ -8,6 +8,7 @@ mod catalog;
 pub mod cli;
 mod clipboard;
 mod commands;
+mod custom_reading;
 mod helpers;
 mod input;
 mod llm_client;
@@ -672,6 +673,11 @@ pub fn run(cli_args: CliArgs) {
             commands::get_app_dir_path,
             commands::get_app_settings,
             commands::get_default_settings,
+            commands::get_custom_reading_state,
+            commands::set_custom_reading_text,
+            commands::start_custom_reading_session,
+            commands::skip_custom_reading_sentence,
+            commands::stop_custom_reading_session,
             commands::get_log_dir_path,
             commands::set_log_level,
             commands::open_recordings_folder,
@@ -721,6 +727,7 @@ pub fn run(cli_args: CliArgs) {
             commands::history::mark_training_review_timeout,
             commands::history::request_training_correction,
             commands::history::save_training_correction,
+            commands::history::update_training_candidate_review,
             commands::history::explicitly_confirm_training_candidate,
             commands::history::exclude_training_candidate,
             commands::history::update_history_limit,
@@ -731,6 +738,7 @@ pub fn run(cli_args: CliArgs) {
             managers::history::HistoryUpdatePayload,
             managers::history::CorrectionRequestPayload,
             overlay::TrainingReviewPayload,
+            custom_reading::CustomReadingCaptureEvent,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,
         ]);
