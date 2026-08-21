@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   commands,
   events,
+  type CustomReadingCaptureError,
   type CustomReadingCaptureEvent,
   type CustomReadingSessionState,
 } from "@/bindings";
@@ -11,6 +12,28 @@ import { Input } from "../ui/Input";
 import { Button } from "../ui/Button";
 import { SettingContainer } from "../ui/SettingContainer";
 import { ToggleSwitch } from "../ui/ToggleSwitch";
+import {
+  createCustomReadingStateReconciler,
+  invokeWhenMounted,
+  shouldReplaceCustomReadingDraft,
+  type CustomReadingStateReconciler,
+  type CustomReadingStateResult,
+} from "./customReadingState";
+
+const customReadingErrorMessageKeys: Record<CustomReadingCaptureError, string> =
+  {
+    audio_persistence:
+      "settings.advanced.trainingMode.customReading.failureReason.audioPersistence",
+    transcription:
+      "settings.advanced.trainingMode.customReading.failureReason.transcription",
+    empty_transcription:
+      "settings.advanced.trainingMode.customReading.failureReason.emptyTranscription",
+    history_persistence:
+      "settings.advanced.trainingMode.customReading.failureReason.historyPersistence",
+    session_state:
+      "settings.advanced.trainingMode.customReading.failureReason.sessionState",
+    busy: "settings.advanced.trainingMode.customReading.failureReason.busy",
+  };
 
 interface TrainingModeProps {
   descriptionMode?: "inline" | "tooltip";
@@ -32,52 +55,107 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
     const [lastCapture, setLastCapture] =
       useState<CustomReadingCaptureEvent | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const customReadingReconcilerRef =
+      useRef<CustomReadingStateReconciler | null>(null);
+    const mountedRef = useRef(false);
+    const customReadingTextDirtyRef = useRef(false);
+
+    const applyAuthoritativeCustomReadingState = useCallback(
+      (state: CustomReadingSessionState) => {
+        if (!mountedRef.current) return;
+        setCustomReading(state);
+        if (
+          shouldReplaceCustomReadingDraft(
+            customReadingTextDirtyRef.current,
+            state,
+          )
+        ) {
+          customReadingTextDirtyRef.current = false;
+          setCustomReadingText(state.sentences.join("\n"));
+        }
+      },
+      [],
+    );
+
+    const refreshCustomReading = useCallback(() => {
+      return customReadingReconcilerRef.current?.refresh() ?? Promise.resolve();
+    }, []);
 
     useEffect(() => {
+      mountedRef.current = true;
       let mounted = true;
-      void commands
-        .getCustomReadingState()
-        .then((result) => {
-          if (!mounted) return;
-          if (result.status === "ok") {
-            setCustomReading(result.data);
-            setCustomReadingText(result.data.sentences.join("\n"));
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (mounted) setCustomReadingLoading(false);
-        });
+      const reconciler = createCustomReadingStateReconciler(
+        () => commands.getCustomReadingState(),
+        applyAuthoritativeCustomReadingState,
+      );
+      customReadingReconcilerRef.current = reconciler;
+      void reconciler.refresh().finally(() => {
+        if (mounted) setCustomReadingLoading(false);
+      });
       return () => {
         mounted = false;
+        mountedRef.current = false;
+        reconciler.dispose();
+        if (customReadingReconcilerRef.current === reconciler) {
+          customReadingReconcilerRef.current = null;
+        }
       };
-    }, []);
+    }, [applyAuthoritativeCustomReadingState]);
 
     useEffect(() => {
+      let disposed = false;
       let unlisten: (() => void) | undefined;
-      void events.customReadingCapture
+      void events.customReadingCaptureEvent
         .listen((event) => {
+          if (disposed || !mountedRef.current) return;
           const payload = event.payload;
           setLastCapture(payload);
-          setCustomReading((current) =>
-            current
-              ? {
-                  ...current,
-                  current_index: payload.current_index,
-                  captured_count: payload.captured_count,
-                  session_active:
-                    payload.outcome === "completed" &&
-                    payload.current_index < payload.total_count,
-                }
-              : current,
-          );
+          void refreshCustomReading();
         })
         .then((cleanup) => {
-          unlisten = cleanup;
+          if (disposed) {
+            cleanup();
+          } else {
+            unlisten = cleanup;
+          }
         })
         .catch(() => undefined);
-      return () => unlisten?.();
-    }, []);
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    }, [refreshCustomReading]);
+
+    useEffect(() => {
+      const handleWindowFocus = () => {
+        if (!mountedRef.current) return;
+        void refreshCustomReading();
+      };
+      const handleVisibilityChange = () => {
+        if (!mountedRef.current || document.visibilityState !== "visible") {
+          return;
+        }
+        void refreshCustomReading();
+      };
+      window.addEventListener("focus", handleWindowFocus);
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+      return () => {
+        window.removeEventListener("focus", handleWindowFocus);
+        document.removeEventListener(
+          "visibilitychange",
+          handleVisibilityChange,
+        );
+      };
+    }, [refreshCustomReading]);
+
+    useEffect(() => {
+      if (!customReading?.session_active) return;
+      const intervalId = window.setInterval(() => {
+        if (!mountedRef.current) return;
+        void refreshCustomReading();
+      }, 1000);
+      return () => window.clearInterval(intervalId);
+    }, [customReading?.session_active, refreshCustomReading]);
 
     const handleDurationChange = (
       event: React.ChangeEvent<HTMLInputElement>,
@@ -89,29 +167,42 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
     };
 
     const applyCustomReadingCommand = async (
-      command: Promise<
-        | { status: "ok"; data: CustomReadingSessionState }
-        | { status: "error"; error: string }
-      >,
-    ) => {
+      command: () => Promise<CustomReadingStateResult>,
+      options: { commitsSentenceText?: boolean } = {},
+    ): Promise<CustomReadingStateResult | undefined> => {
+      if (!mountedRef.current) return undefined;
       setCustomReadingUpdating(true);
       try {
-        const result = await command;
+        const result = await invokeWhenMounted(
+          () => mountedRef.current,
+          command,
+        );
+        if (result === undefined) return undefined;
+        if (!mountedRef.current) return result;
         if (result.status === "ok") {
-          setCustomReading(result.data);
-          setCustomReadingText(result.data.sentences.join("\n"));
+          if (options.commitsSentenceText) {
+            customReadingTextDirtyRef.current = false;
+          }
+          applyAuthoritativeCustomReadingState(result.data);
+          await refreshCustomReading();
         }
         return result;
+      } catch (error) {
+        return {
+          status: "error",
+          error: error instanceof Error ? error.message : String(error),
+        };
       } finally {
-        setCustomReadingUpdating(false);
+        if (mountedRef.current) setCustomReadingUpdating(false);
       }
     };
 
     const saveCustomReadingList = async () => {
       const result = await applyCustomReadingCommand(
-        commands.setCustomReadingText(customReadingText),
+        () => commands.setCustomReadingText(customReadingText),
+        { commitsSentenceText: true },
       );
-      if (result.status === "error") {
+      if (mountedRef.current && result?.status === "error") {
         setLastCapture(null);
       }
     };
@@ -124,26 +215,38 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
       if (!file) return;
       try {
         const text = await file.text();
-        setCustomReadingText(text);
+        if (mountedRef.current) {
+          customReadingTextDirtyRef.current = true;
+          setCustomReadingText(text);
+        }
         const result = await applyCustomReadingCommand(
-          commands.setCustomReadingText(text),
+          () => commands.setCustomReadingText(text),
+          { commitsSentenceText: true },
         );
-        if (result.status === "error") setLastCapture(null);
+        if (mountedRef.current && result?.status === "error") {
+          setLastCapture(null);
+        }
       } catch {
-        setLastCapture(null);
+        if (mountedRef.current) setLastCapture(null);
       }
     };
 
     const startCustomReading = async () => {
-      await applyCustomReadingCommand(commands.startCustomReadingSession());
+      await applyCustomReadingCommand(() =>
+        commands.startCustomReadingSession(),
+      );
     };
 
     const skipCustomReading = async () => {
-      await applyCustomReadingCommand(commands.skipCustomReadingSentence());
+      await applyCustomReadingCommand(() =>
+        commands.skipCustomReadingSentence(),
+      );
     };
 
     const stopCustomReading = async () => {
-      await applyCustomReadingCommand(commands.stopCustomReadingSession());
+      await applyCustomReadingCommand(() =>
+        commands.stopCustomReadingSession(),
+      );
     };
 
     const currentExpectedSentence =
@@ -151,6 +254,14 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
       customReading.current_index < customReading.sentences.length
         ? customReading.sentences[customReading.current_index]
         : null;
+    const sessionStatus = customReading
+      ? customReading.session_active
+        ? t("settings.advanced.trainingMode.customReading.sessionActive")
+        : customReading.sentences.length > 0 &&
+            customReading.current_index >= customReading.sentences.length
+          ? t("settings.advanced.trainingMode.customReading.sessionComplete")
+          : t("settings.advanced.trainingMode.customReading.sessionInactive")
+      : null;
     const actionDisabled = customReadingLoading || customReadingUpdating;
     const listEditingDisabled =
       actionDisabled || customReading?.session_active === true;
@@ -228,7 +339,10 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
           <div className="space-y-3">
             <textarea
               value={customReadingText}
-              onChange={(event) => setCustomReadingText(event.target.value)}
+              onChange={(event) => {
+                customReadingTextDirtyRef.current = true;
+                setCustomReadingText(event.target.value);
+              }}
               disabled={listEditingDisabled}
               aria-label={t(
                 "settings.advanced.trainingMode.customReading.inputLabel",
@@ -290,7 +404,12 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
                   </ol>
                 )}
                 <div className="rounded-md border border-mid-gray/20 p-3">
-                  <p className="text-xs font-medium uppercase tracking-wide text-mid-gray">
+                  {sessionStatus && (
+                    <p className="text-sm font-medium text-text">
+                      {sessionStatus}
+                    </p>
+                  )}
+                  <p className="mt-2 text-xs font-medium uppercase tracking-wide text-mid-gray">
                     {t(
                       "settings.advanced.trainingMode.customReading.currentSentence",
                     )}
@@ -360,6 +479,15 @@ export const TrainingMode: React.FC<TrainingModeProps> = React.memo(
                         "settings.advanced.trainingMode.customReading.lastFailure",
                       )}
                 </p>
+                {lastCapture.outcome === "failed" && (
+                  <p className="mt-1 text-text/80">
+                    {lastCapture.error
+                      ? t(customReadingErrorMessageKeys[lastCapture.error])
+                      : t(
+                          "settings.advanced.trainingMode.customReading.failureReason.unknown",
+                        )}
+                  </p>
+                )}
                 {lastCapture.transcription_text && (
                   <p className="mt-1 whitespace-pre-wrap text-text/80">
                     {lastCapture.transcription_text}

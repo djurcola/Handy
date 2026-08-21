@@ -546,7 +546,7 @@ impl ShortcutAction for TranscribeAction {
         match settings.overlay_style {
             OverlayStyle::Live if model_supports_streaming => utils::show_streaming_overlay(app),
             OverlayStyle::Live | OverlayStyle::Minimal => show_recording_overlay(app),
-            OverlayStyle::None => {} // show_overlay_state no-ops on None anyway
+            OverlayStyle::None => utils::disable_recording_overlay(app),
         }
         // Everything above runs before capture can begin, so each span here is
         // added keypress->capture latency.
@@ -674,7 +674,7 @@ impl ShortcutAction for TranscribeAction {
         // Stop should give immediate visual feedback. Live streaming can keep
         // the larger panel, but it still switches from listening to a working
         // spinner while the stream finalizes. Non-streaming paths use the
-        // compact transcribing pill (None no-ops in show_*).
+        // compact transcribing pill (None applies the terminal hidden state).
         let style = get_settings(app).overlay_style;
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
@@ -1001,6 +1001,7 @@ impl ShortcutAction for TranscribeAction {
                                 let review_payload = review_entry.map(|entry| {
                                     crate::overlay::TrainingReviewPayload {
                                         history_entry_id: entry.id,
+                                        review_generation: 0,
                                         file_name: entry.file_name,
                                         transcription_text: entry.transcription_text,
                                         training_review_duration_seconds,

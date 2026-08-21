@@ -1,6 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { readFile } from "@tauri-apps/plugin-fs";
 import React, {
   useCallback,
@@ -23,8 +22,21 @@ import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { useOsType } from "@/hooks/useOsType";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 import { AudioPlayer } from "@/components/ui/AudioPlayer";
+import {
+  clearMatchingReviewRequestSlots,
+  createAsyncDisposalGate,
+  createBoundedRetryRunner,
+  createOverlayOperationGuard,
+  settleTrainingReviewTimeout,
+  type OverlayOperationToken,
+} from "./recordingOverlayLifecycle";
+import { markReviewTimeout } from "./trainingReview";
 type OverlayState =
-  "recording" | "streaming" | "transcribing" | "processing" | "review";
+  | "recording"
+  | "streaming"
+  | "transcribing"
+  | "processing"
+  | "review";
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
@@ -61,6 +73,8 @@ const RecordingOverlay: React.FC = () => {
   const [reviewEditing, setReviewEditing] = useState(false);
   const [reviewEditText, setReviewEditText] = useState("");
   const [reviewActionError, setReviewActionError] = useState(false);
+  const [reviewActionPending, setReviewActionPending] = useState(false);
+  const [reviewEditPending, setReviewEditPending] = useState(false);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -69,17 +83,59 @@ const RecordingOverlay: React.FC = () => {
   const capRef = useRef<HTMLDivElement>(null);
   const reviewEditorRef = useRef<HTMLTextAreaElement>(null);
   const pinnedRef = useRef(true);
-  const reviewTimeoutRequestedRef = useRef(false);
-  const reviewActionRequestedRef = useRef(false);
+  const reviewTimeoutRequestedRef = useRef<OverlayOperationToken | null>(null);
+  const reviewActionRequestedRef = useRef<OverlayOperationToken | null>(null);
+  const reviewEditRequestedRef = useRef<OverlayOperationToken | null>(null);
+  const reviewEditorActivationRef = useRef<OverlayOperationToken | null>(null);
   const reviewEntryIdRef = useRef<number | null>(null);
-  const overlayStateGenerationRef = useRef(0);
+  const overlayLifecycleRef = useRef(createOverlayOperationGuard());
+  const reviewRestoreRetryRef = useRef(createBoundedRetryRunner());
+  const reviewDismissRetryRef = useRef(createBoundedRetryRunner());
   const direction = getLanguageDirection(i18n.language);
   const osType = useOsType();
 
+  const invalidateReviewOperations = useCallback(() => {
+    const lifecycle = overlayLifecycleRef.current;
+    lifecycle.invalidate();
+    reviewRestoreRetryRef.current.invalidate();
+    reviewDismissRetryRef.current.invalidate();
+    reviewTimeoutRequestedRef.current = null;
+    reviewActionRequestedRef.current = null;
+    reviewEditRequestedRef.current = null;
+    reviewEditorActivationRef.current = null;
+    if (!lifecycle.isDisposed()) {
+      setReviewActionPending(false);
+      setReviewEditPending(false);
+    }
+  }, []);
+
+  const isCurrentReviewOperation = useCallback(
+    (operation: OverlayOperationToken, entryId: number) =>
+      overlayLifecycleRef.current.isCurrent(operation, entryId) &&
+      reviewEntryIdRef.current === entryId,
+    [],
+  );
+
   useEffect(() => {
+    if (overlayLifecycleRef.current.isDisposed()) {
+      // React StrictMode can replay effects while preserving refs. Start a new
+      // lifetime for that replay after the previous effect disposed its guard.
+      overlayLifecycleRef.current = createOverlayOperationGuard();
+    }
+    const listenerSetup = createAsyncDisposalGate();
+    const lifecycle = overlayLifecycleRef.current;
+
     const setupEventListeners = async () => {
+      if (listenerSetup.isDisposed()) return () => listenerSetup.dispose();
+
       const unlistenShow = await listen("show-overlay", async (event) => {
-        const generation = ++overlayStateGenerationRef.current;
+        if (listenerSetup.isDisposed()) return;
+        invalidateReviewOperations();
+        reviewEntryIdRef.current = null;
+        setReview(null);
+        setReviewEditing(false);
+        setReviewActionError(false);
+        const generation = lifecycle.currentGeneration();
         const overlayState = event.payload as OverlayState;
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
@@ -92,11 +148,21 @@ const RecordingOverlay: React.FC = () => {
         }
 
         await syncLanguageFromSettings();
+        if (
+          listenerSetup.isDisposed() ||
+          !lifecycle.isCurrentGeneration(generation)
+        ) {
+          return;
+        }
         // The Live panel flows downward from a top overlay and upward from a
         // bottom one; read the placement so the layout can flip to match.
         try {
           const settings = await commands.getAppSettings();
-          if (settings.status === "ok") {
+          if (
+            settings.status === "ok" &&
+            !listenerSetup.isDisposed() &&
+            lifecycle.isCurrentGeneration(generation)
+          ) {
             setPosition(
               settings.data.overlay_position === "top" ? "top" : "bottom",
             );
@@ -106,7 +172,12 @@ const RecordingOverlay: React.FC = () => {
         }
         // Settings I/O above is asynchronous. Do not let an older recording
         // event overwrite a review card that arrived while it was pending.
-        if (generation !== overlayStateGenerationRef.current) return;
+        if (
+          listenerSetup.isDisposed() ||
+          !lifecycle.isCurrentGeneration(generation)
+        ) {
+          return;
+        }
         setState(overlayState);
         if (overlayState === "streaming") {
           setPhase("listening");
@@ -116,18 +187,27 @@ const RecordingOverlay: React.FC = () => {
         }
         setIsVisible(true);
       });
+      listenerSetup.retain(unlistenShow);
+      if (listenerSetup.isDisposed()) return () => listenerSetup.dispose();
 
       const unlistenHide = await listen("hide-overlay", () => {
+        if (listenerSetup.isDisposed()) return;
+        invalidateReviewOperations();
+        reviewEntryIdRef.current = null;
+        setReview(null);
+        setReviewEditing(false);
+        setReviewActionError(false);
         setIsVisible(false);
         setCaptureReady(false);
       });
+      listenerSetup.retain(unlistenHide);
+      if (listenerSetup.isDisposed()) return () => listenerSetup.dispose();
 
       const unlistenReview = await events.trainingReviewPayload.listen(
         (event) => {
+          if (listenerSetup.isDisposed()) return;
           const payload: TrainingReviewPayload = event.payload;
-          ++overlayStateGenerationRef.current;
-          reviewTimeoutRequestedRef.current = false;
-          reviewActionRequestedRef.current = false;
+          invalidateReviewOperations();
           reviewEntryIdRef.current = payload.history_entry_id;
           setReview(payload);
           setReviewSecondsRemaining(payload.training_review_duration_seconds);
@@ -139,13 +219,19 @@ const RecordingOverlay: React.FC = () => {
           setIsVisible(true);
         },
       );
+      listenerSetup.retain(unlistenReview);
+      if (listenerSetup.isDisposed()) return () => listenerSetup.dispose();
 
       const unlistenReady = await listen("recording-ready", () => {
+        if (listenerSetup.isDisposed()) return;
         setElapsed(0);
         setCaptureReady(true);
       });
+      listenerSetup.retain(unlistenReady);
+      if (listenerSetup.isDisposed()) return () => listenerSetup.dispose();
 
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
+        if (listenerSetup.isDisposed()) return;
         const newLevels = event.payload as number[];
         // Exponential smoothing across the 16 buckets, then take the first N
         // bars for the shared waveform.
@@ -156,66 +242,180 @@ const RecordingOverlay: React.FC = () => {
         smoothedLevelsRef.current = smoothed;
         setLevels(smoothed.slice(0, WAVE_BARS));
       });
+      listenerSetup.retain(unlistenLevel);
+      if (listenerSetup.isDisposed()) return () => listenerSetup.dispose();
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
+        if (listenerSetup.isDisposed()) return;
         setStreamText(event.payload);
       });
+      listenerSetup.retain(unlistenStream);
+      if (listenerSetup.isDisposed()) return () => listenerSetup.dispose();
 
       const unlistenPhase = await events.streamPhaseEvent.listen((event) => {
+        if (listenerSetup.isDisposed()) return;
         const payload: StreamPhaseEvent = event.payload;
         setPhase(payload.phase);
         if (payload.kind) setWorkKind(payload.kind);
       });
+      listenerSetup.retain(unlistenPhase);
 
-      return () => {
-        unlistenShow();
-        unlistenHide();
-        unlistenReview();
-        unlistenReady();
-        unlistenLevel();
-        unlistenStream();
-        unlistenPhase();
-      };
+      return () => listenerSetup.dispose();
     };
 
-    setupEventListeners();
-  }, []);
+    void setupEventListeners()
+      .then((cleanup) => listenerSetup.adopt(cleanup))
+      .catch((error) => {
+        listenerSetup.dispose();
+        console.error("Failed to set up recording overlay listeners:", error);
+      });
 
-  const dismissReview = useCallback((expectedEntryId?: number) => {
-    if (
-      expectedEntryId !== undefined &&
-      reviewEntryIdRef.current !== expectedEntryId
-    ) {
-      return;
-    }
-    reviewTimeoutRequestedRef.current = true;
-    reviewEntryIdRef.current = null;
-    setReviewPaused(true);
-    setReviewEditing(false);
-    setReviewActionError(false);
-    setReview(null);
-    setIsVisible(false);
-    // This is the same non-focusable overlay webview; hiding it locally avoids
-    // introducing an activating window or a second backend action.
-    void getCurrentWebviewWindow()
-      .hide()
-      .catch(() => {});
-  }, []);
+    return () => {
+      listenerSetup.dispose();
+      lifecycle.dispose();
+    };
+  }, [invalidateReviewOperations]);
 
-  const enterReviewEdit = useCallback(() => {
+  const dismissReview = useCallback(
+    async (expectedEntryId?: number): Promise<boolean> => {
+      const lifecycle = overlayLifecycleRef.current;
+      const entryId = expectedEntryId ?? reviewEntryIdRef.current;
+      if (
+        lifecycle.isDisposed() ||
+        entryId === null ||
+        entryId === undefined ||
+        reviewEntryIdRef.current !== entryId
+      ) {
+        return false;
+      }
+
+      const operation = lifecycle.begin(entryId);
+      if (!operation) return false;
+      const activeReview = review;
+      if (!activeReview || activeReview.history_entry_id !== entryId) {
+        return false;
+      }
+      const isCurrentDismissal = () =>
+        isCurrentReviewOperation(operation, entryId) &&
+        reviewEntryIdRef.current === entryId;
+      const outcome = await reviewDismissRetryRef.current.run({
+        maxAttempts: 2,
+        delayMs: 150,
+        isCurrent: isCurrentDismissal,
+        attempt: async () => {
+          const result = await commands.dismissTrainingReview(
+            entryId,
+            activeReview.review_generation,
+          );
+          if (result.status === "error") {
+            console.error("Failed to dismiss training review:", result.error);
+            return false;
+          }
+          return true;
+        },
+        onAttemptError: (error) => {
+          console.error("Failed to dismiss training review:", error);
+        },
+        onTerminalFailure: () => {
+          const cleared = clearMatchingReviewRequestSlots(
+            [
+              reviewActionRequestedRef,
+              reviewEditRequestedRef,
+              reviewTimeoutRequestedRef,
+            ],
+            operation,
+            isCurrentDismissal,
+          );
+          if (!cleared) return;
+          setReviewActionPending(false);
+          setReviewEditPending(false);
+          setReviewActionError(true);
+          setReviewPaused(true);
+        },
+      });
+
+      if (outcome !== "succeeded" || !isCurrentDismissal()) return false;
+      invalidateReviewOperations();
+      reviewEntryIdRef.current = null;
+      setReviewPaused(true);
+      setReviewEditing(false);
+      setReviewActionError(false);
+      setReview(null);
+      setIsVisible(false);
+      return true;
+    },
+    [invalidateReviewOperations, isCurrentReviewOperation, review],
+  );
+
+  const enterReviewEdit = useCallback(async () => {
+    const lifecycle = overlayLifecycleRef.current;
     if (
+      lifecycle.isDisposed() ||
       !review ||
       reviewEntryIdRef.current !== review.history_entry_id ||
       reviewActionRequestedRef.current ||
+      reviewEditRequestedRef.current ||
       reviewTimeoutRequestedRef.current
     ) {
       return;
     }
+
+    const entryId = review.history_entry_id;
+    const operation = lifecycle.begin(entryId);
+    if (!operation) return;
+    reviewEditRequestedRef.current = operation;
+    reviewEditorActivationRef.current = null;
+    setReviewEditPending(true);
     setReviewActionError(false);
+    setReviewPaused(true);
+
+    let activated = false;
+    try {
+      const result = await commands.activateTrainingReviewEditor(
+        entryId,
+        review.review_generation,
+      );
+      activated = result.status === "ok";
+      if (result.status === "error") {
+        console.error(
+          "Failed to activate the training review editor:",
+          result.error,
+        );
+      }
+    } catch (error) {
+      console.error("Failed to activate the training review editor:", error);
+    }
+
+    // Rust validates the active review again immediately before native focus.
+    // Keep the React generation guard around the asynchronous command so a
+    // replacement payload can never render the old editor.
+    const stillCurrent =
+      isCurrentReviewOperation(operation, entryId) &&
+      reviewEditRequestedRef.current === operation &&
+      !reviewActionRequestedRef.current &&
+      !reviewTimeoutRequestedRef.current;
+    if (!activated || !stillCurrent) {
+      if (reviewEditRequestedRef.current === operation) {
+        reviewEditRequestedRef.current = null;
+        reviewEditorActivationRef.current = null;
+        if (!lifecycle.isDisposed()) setReviewEditPending(false);
+      }
+      if (stillCurrent) {
+        // Rust restores non-focusability when activation fails.
+        setReviewEditing(false);
+        setReviewPaused(true);
+        setReviewActionError(true);
+      }
+      return;
+    }
+
+    reviewEditRequestedRef.current = null;
+    reviewEditorActivationRef.current = operation;
+    setReviewEditPending(false);
     setReviewEditText(review.transcription_text);
     setReviewEditing(true);
     setReviewPaused(true);
-  }, [review]);
+  }, [isCurrentReviewOperation, review]);
 
   useEffect(() => {
     if (!reviewEditing) return;
@@ -223,10 +423,13 @@ const RecordingOverlay: React.FC = () => {
   }, [reviewEditing]);
 
   const saveReviewCorrection = useCallback(async () => {
+    const lifecycle = overlayLifecycleRef.current;
     if (
+      lifecycle.isDisposed() ||
       !review ||
       reviewEntryIdRef.current !== review.history_entry_id ||
       reviewActionRequestedRef.current ||
+      reviewEditRequestedRef.current ||
       reviewTimeoutRequestedRef.current
     ) {
       return;
@@ -238,7 +441,10 @@ const RecordingOverlay: React.FC = () => {
     }
 
     const entryId = review.history_entry_id;
-    reviewActionRequestedRef.current = true;
+    const operation = lifecycle.begin(entryId);
+    if (!operation) return;
+    reviewActionRequestedRef.current = operation;
+    setReviewActionPending(true);
     setReviewPaused(true);
     setReviewActionError(false);
     try {
@@ -247,6 +453,12 @@ const RecordingOverlay: React.FC = () => {
         reviewEditText,
       );
       if (
+        !isCurrentReviewOperation(operation, entryId) ||
+        reviewActionRequestedRef.current !== operation
+      ) {
+        return;
+      }
+      if (
         result.status !== "ok" ||
         result.data.review_status !== "corrected" ||
         result.data.corrected_verbatim !== reviewEditText ||
@@ -254,35 +466,51 @@ const RecordingOverlay: React.FC = () => {
       ) {
         throw new Error("Training correction was not persisted");
       }
-      dismissReview(entryId);
+      await dismissReview(entryId);
     } catch (error) {
       console.error("Failed to save training correction:", error);
       // Keep the card and its direct provenance visible; never infer success
       // from a command failure or a stale result.
-      if (reviewEntryIdRef.current === entryId) {
-        reviewActionRequestedRef.current = false;
+      if (
+        isCurrentReviewOperation(operation, entryId) &&
+        reviewActionRequestedRef.current === operation
+      ) {
+        reviewActionRequestedRef.current = null;
+        setReviewActionPending(false);
         setReviewActionError(true);
         setReviewPaused(true);
       }
     }
-  }, [dismissReview, review, reviewEditText]);
+  }, [dismissReview, isCurrentReviewOperation, review, reviewEditText]);
 
   const excludeReview = useCallback(async () => {
+    const lifecycle = overlayLifecycleRef.current;
     if (
+      lifecycle.isDisposed() ||
       !review ||
       reviewEntryIdRef.current !== review.history_entry_id ||
       reviewActionRequestedRef.current ||
+      reviewEditRequestedRef.current ||
       reviewTimeoutRequestedRef.current
     ) {
       return;
     }
 
     const entryId = review.history_entry_id;
-    reviewActionRequestedRef.current = true;
+    const operation = lifecycle.begin(entryId);
+    if (!operation) return;
+    reviewActionRequestedRef.current = operation;
+    setReviewActionPending(true);
     setReviewPaused(true);
     setReviewActionError(false);
     try {
       const result = await commands.excludeTrainingCandidate(entryId);
+      if (
+        !isCurrentReviewOperation(operation, entryId) ||
+        reviewActionRequestedRef.current !== operation
+      ) {
+        return;
+      }
       if (
         result.status !== "ok" ||
         result.data.review_status !== "excluded" ||
@@ -290,41 +518,114 @@ const RecordingOverlay: React.FC = () => {
       ) {
         throw new Error("Training exclusion was not persisted");
       }
-      dismissReview(entryId);
+      await dismissReview(entryId);
     } catch (error) {
       console.error("Failed to exclude training candidate:", error);
-      if (reviewEntryIdRef.current === entryId) {
-        reviewActionRequestedRef.current = false;
+      if (
+        isCurrentReviewOperation(operation, entryId) &&
+        reviewActionRequestedRef.current === operation
+      ) {
+        reviewActionRequestedRef.current = null;
+        setReviewActionPending(false);
         setReviewActionError(true);
         setReviewPaused(true);
       }
     }
-  }, [dismissReview, review]);
+  }, [dismissReview, isCurrentReviewOperation, review]);
 
-  const cancelReviewEdit = useCallback(() => {
-    if (!review) return;
+  const cancelReviewEdit = useCallback(async () => {
+    const lifecycle = overlayLifecycleRef.current;
+    if (
+      lifecycle.isDisposed() ||
+      !review ||
+      reviewActionRequestedRef.current ||
+      reviewTimeoutRequestedRef.current ||
+      reviewEditRequestedRef.current ||
+      reviewEditorActivationRef.current === null
+    ) {
+      return;
+    }
+
+    const entryId = review.history_entry_id;
+    const operation = lifecycle.begin(entryId);
+    if (!operation) return;
+    reviewEditRequestedRef.current = operation;
+    setReviewEditPending(true);
+    setReviewActionError(false);
+    setReviewPaused(true);
+
+    const isCurrentRestore = () =>
+      isCurrentReviewOperation(operation, entryId) &&
+      reviewEditRequestedRef.current === operation;
+    const outcome = await reviewRestoreRetryRef.current.run({
+      maxAttempts: 2,
+      delayMs: 150,
+      isCurrent: isCurrentRestore,
+      attempt: async () => {
+        const result = await commands.restoreTrainingReviewDisplay(
+          entryId,
+          review.review_generation,
+        );
+        if (result.status === "error") {
+          console.error(
+            "Failed to restore the training review display:",
+            result.error,
+          );
+          return false;
+        }
+        return true;
+      },
+      onAttemptError: (error) => {
+        console.error("Failed to restore the training review display:", error);
+      },
+      onTerminalFailure: () => {
+        if (!isCurrentRestore()) return;
+        reviewEditRequestedRef.current = null;
+        setReviewEditPending(false);
+        // Keep the editor open: native restoration did not succeed, so the UI
+        // must not claim that it returned to non-focusable display mode.
+        setReviewActionError(true);
+        setReviewPaused(true);
+      },
+    });
+
+    if (outcome !== "succeeded" || !isCurrentRestore()) return;
+    reviewEditRequestedRef.current = null;
+    reviewEditorActivationRef.current = null;
+    setReviewEditPending(false);
     setReviewEditText(review.transcription_text);
     setReviewEditing(false);
     setReviewActionError(false);
     setReviewPaused(false);
-  }, [review]);
-
+  }, [isCurrentReviewOperation, review]);
   const confirmReview = useCallback(async () => {
+    const lifecycle = overlayLifecycleRef.current;
     if (
+      lifecycle.isDisposed() ||
       !review ||
       reviewEntryIdRef.current !== review.history_entry_id ||
       reviewActionRequestedRef.current ||
+      reviewEditRequestedRef.current ||
       reviewTimeoutRequestedRef.current
     ) {
       return;
     }
 
     const entryId = review.history_entry_id;
-    reviewActionRequestedRef.current = true;
+    const operation = lifecycle.begin(entryId);
+    if (!operation) return;
+    reviewActionRequestedRef.current = operation;
+    setReviewActionPending(true);
     setReviewPaused(true);
     setReviewActionError(false);
     try {
       const result = await commands.explicitlyConfirmTrainingCandidate(entryId);
+      if (
+        !isCurrentReviewOperation(operation, entryId) ||
+        reviewActionRequestedRef.current !== operation
+      ) {
+        return;
+      }
       if (
         result.status !== "ok" ||
         result.data.review_status !== "explicitly_correct" ||
@@ -332,16 +633,20 @@ const RecordingOverlay: React.FC = () => {
       ) {
         throw new Error("Training confirmation was not persisted");
       }
-      dismissReview(entryId);
+      await dismissReview(entryId);
     } catch (error) {
       console.error("Failed to confirm training review:", error);
-      if (reviewEntryIdRef.current === entryId) {
-        reviewActionRequestedRef.current = false;
+      if (
+        isCurrentReviewOperation(operation, entryId) &&
+        reviewActionRequestedRef.current === operation
+      ) {
+        reviewActionRequestedRef.current = null;
+        setReviewActionPending(false);
         setReviewActionError(true);
         setReviewPaused(true);
       }
     }
-  }, [dismissReview, review]);
+  }, [dismissReview, isCurrentReviewOperation, review]);
 
   const getReviewAudioUrl = useCallback(async () => {
     if (!review) return null;
@@ -369,22 +674,63 @@ const RecordingOverlay: React.FC = () => {
   }, [review, isVisible, state, reviewPaused]);
 
   useEffect(() => {
+    const lifecycle = overlayLifecycleRef.current;
     if (
+      lifecycle.isDisposed() ||
       !review ||
       reviewSecondsRemaining > 0 ||
       reviewPaused ||
       reviewActionRequestedRef.current ||
+      reviewEditRequestedRef.current ||
       reviewTimeoutRequestedRef.current
     ) {
       return;
     }
-    reviewTimeoutRequestedRef.current = true;
-    // A command failure intentionally leaves the entry pending. The UI still
-    // closes: it must never retry or infer a status locally.
-    void commands
-      .markTrainingReviewTimeout(review.history_entry_id)
-      .finally(() => dismissReview(review.history_entry_id));
-  }, [dismissReview, review, reviewSecondsRemaining, reviewPaused]);
+    const entryId = review.history_entry_id;
+    const operation = lifecycle.begin(entryId);
+    if (!operation) return;
+    reviewTimeoutRequestedRef.current = operation;
+    setReviewActionPending(true);
+    setReviewPaused(true);
+    // A persistence failure intentionally leaves the entry pending. The UI
+    // never retries or infers a review status locally; native dismissal has its
+    // own bounded retry. The helper catches rejection before dismissal so a
+    // failed persistence request cannot become an unhandled rejection.
+    void settleTrainingReviewTimeout(
+      async () => {
+        const result = await markReviewTimeout(
+          review,
+          (timeoutEntryId, generation) =>
+            commands.markTrainingReviewTimeout(timeoutEntryId, generation),
+        );
+        if (result.status === "error") {
+          console.error(
+            "Failed to persist training review timeout:",
+            result.error,
+          );
+        }
+      },
+      async () => {
+        if (
+          isCurrentReviewOperation(operation, entryId) &&
+          reviewTimeoutRequestedRef.current === operation
+        ) {
+          await dismissReview(entryId);
+        }
+      },
+      (error) => {
+        console.error("Failed to persist training review timeout:", error);
+      },
+    ).catch((error) => {
+      console.error("Failed to dismiss timed-out training review:", error);
+    });
+  }, [
+    dismissReview,
+    isCurrentReviewOperation,
+    review,
+    reviewSecondsRemaining,
+    reviewPaused,
+  ]);
 
   // Elapsed capture timer starts only once microphone samples are flowing.
   useEffect(() => {
@@ -481,14 +827,30 @@ const RecordingOverlay: React.FC = () => {
 
   // ---- Training review: non-activating, short-lived direct-model provenance ----
   if (state === "review" && review) {
-    const actionInFlight = reviewActionRequestedRef.current;
+    const actionInFlight =
+      reviewActionPending ||
+      reviewActionRequestedRef.current !== null ||
+      reviewTimeoutRequestedRef.current !== null;
+    const editActivationInFlight =
+      reviewEditPending || reviewEditRequestedRef.current !== null;
+    const reviewControlsInFlight = actionInFlight || editActivationInFlight;
+    const editorActivation = reviewEditorActivationRef.current;
+    const reviewEditorOpen =
+      reviewEditing &&
+      editorActivation !== null &&
+      isCurrentReviewOperation(editorActivation, review.history_entry_id);
     return (
       <div dir={direction} className={`ov-stage ${position} review-stage`}>
         <section
           className="review-card"
           onPointerEnter={() => setReviewPaused(true)}
           onPointerLeave={() => {
-            if (!reviewEditing && !reviewActionRequestedRef.current) {
+            if (
+              !reviewEditorOpen &&
+              !reviewActionRequestedRef.current &&
+              !reviewEditRequestedRef.current &&
+              !reviewActionError
+            ) {
               setReviewPaused(false);
             }
           }}
@@ -502,7 +864,7 @@ const RecordingOverlay: React.FC = () => {
               })}
             </span>
           </div>
-          {reviewEditing ? (
+          {reviewEditorOpen ? (
             <>
               <label
                 className="review-edit-label"
@@ -533,7 +895,7 @@ const RecordingOverlay: React.FC = () => {
           ) : (
             <div className="review-text">{review.transcription_text}</div>
           )}
-          {!reviewEditing && reviewActionError && (
+          {!reviewEditorOpen && reviewActionError && (
             <p className="review-error">{t("overlay.review.actionFailed")}</p>
           )}
           <AudioPlayer
@@ -541,12 +903,12 @@ const RecordingOverlay: React.FC = () => {
             className="review-player"
           />
           <div className="review-actions">
-            {reviewEditing ? (
+            {reviewEditorOpen ? (
               <>
                 <button
                   className="review-adjust"
                   disabled={actionInFlight}
-                  onClick={cancelReviewEdit}
+                  onClick={() => void cancelReviewEdit()}
                 >
                   {t("overlay.review.cancel")}
                 </button>
@@ -561,16 +923,16 @@ const RecordingOverlay: React.FC = () => {
             ) : (
               <button
                 className="review-adjust"
-                disabled={actionInFlight}
-                onClick={enterReviewEdit}
+                disabled={reviewControlsInFlight}
+                onClick={() => void enterReviewEdit()}
               >
                 {t("overlay.review.edit")}
               </button>
             )}
-            {!reviewEditing && (
+            {!reviewEditorOpen && (
               <button
                 className="review-confirm"
-                disabled={actionInFlight}
+                disabled={reviewControlsInFlight}
                 onClick={() => void confirmReview()}
               >
                 {t("overlay.review.confirmCorrect")}
@@ -578,7 +940,7 @@ const RecordingOverlay: React.FC = () => {
             )}
             <button
               className="review-exclude"
-              disabled={actionInFlight}
+              disabled={reviewControlsInFlight}
               onClick={() => void excludeReview()}
             >
               {t("overlay.review.exclude")}

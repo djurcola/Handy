@@ -239,13 +239,27 @@ pub async fn exclude_training_candidate(
 #[tauri::command]
 #[specta::specta]
 pub async fn mark_training_review_timeout(
-    _app: AppHandle,
+    app: AppHandle,
     history_manager: State<'_, Arc<HistoryManager>>,
     id: i64,
+    review_generation: u64,
 ) -> Result<HistoryEntry, String> {
-    history_manager
-        .mark_training_review_timeout(id)
-        .map_err(|e| e.to_string())
+    let history_manager = Arc::clone(&history_manager);
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let result =
+            crate::overlay::authorize_training_review_timeout(id, review_generation, || {
+                history_manager
+                    .mark_training_review_timeout(id)
+                    .map_err(|error| error.to_string())
+            });
+        let _ = sender.send(result);
+    })
+    .map_err(|error| format!("Failed to queue training review timeout: {error}"))?;
+
+    receiver
+        .await
+        .map_err(|_| "Training review timeout operation was cancelled".to_string())?
 }
 
 #[tauri::command]

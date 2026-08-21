@@ -965,9 +965,9 @@ async retryHistoryEntryTranscription(id: number) : Promise<Result<null, string>>
  * review card was created for. A stale card receives the current entry without
  * altering its later review status.
  */
-async markTrainingReviewTimeout(id: number) : Promise<Result<HistoryEntry, string>> {
+async markTrainingReviewTimeout(id: number, reviewGeneration: number) : Promise<Result<HistoryEntry, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("mark_training_review_timeout", { id }) };
+    return { status: "ok", data: await TAURI_INVOKE("mark_training_review_timeout", { id, reviewGeneration }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1022,6 +1022,39 @@ async excludeTrainingCandidate(id: number) : Promise<Result<HistoryEntry, string
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Activate the editor only for the currently displayed review entry.
+ */
+async activateTrainingReviewEditor(entryId: number, reviewGeneration: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("activate_training_review_editor", { entryId, reviewGeneration }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Restore the current review to its visible, pointer-interactive display mode.
+ */
+async restoreTrainingReviewDisplay(entryId: number, reviewGeneration: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("restore_training_review_display", { entryId, reviewGeneration }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Dismiss the current review, disabling cursor hit-testing before its fade.
+ */
+async dismissTrainingReview(entryId: number, reviewGeneration: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("dismiss_training_review", { entryId, reviewGeneration }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async updateHistoryLimit(limit: number) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("update_history_limit", { limit }) };
@@ -1057,14 +1090,14 @@ async isLaptop() : Promise<Result<boolean, string>> {
 
 export const events = __makeEvents__<{
 correctionRequestPayload: CorrectionRequestPayload,
-customReadingCapture: CustomReadingCaptureEvent,
+customReadingCaptureEvent: CustomReadingCaptureEvent,
 historyUpdatePayload: HistoryUpdatePayload,
 streamPhaseEvent: StreamPhaseEvent,
 streamTextEvent: StreamTextEvent,
 trainingReviewPayload: TrainingReviewPayload
 }>({
 correctionRequestPayload: "correction-request-payload",
-customReadingCapture: "custom-reading-capture",
+customReadingCaptureEvent: "custom-reading-capture-event",
 historyUpdatePayload: "history-update-payload",
 streamPhaseEvent: "stream-phase-event",
 streamTextEvent: "stream-text-event",
@@ -1147,7 +1180,11 @@ export type EngineType =
  */
 "TranscribeCpp" | "Parakeet" | "Moonshine" | "MoonshineStreaming" | "SenseVoice" | "GigaAM" | "Canary" | "Cohere"
 export type GpuDeviceOption = { id: number; name: string; total_vram_mb: number }
-export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; training_candidate: boolean; review_status: TrainingReviewStatus; corrected_verbatim: string | null; reviewed_at: number | null; expected_text: string | null;
+export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; training_candidate: boolean; review_status: TrainingReviewStatus; corrected_verbatim: string | null; reviewed_at: number | null;
+/**
+ * Sentence shown to the reader for a custom-reading capture.
+ */
+expected_text: string | null;
 /**
  * Non-secret origin known when this recording was captured; null for legacy rows.
  */
@@ -1293,7 +1330,11 @@ export type TrainingExportSummary = { output_path: string; exported_count: numbe
  * The complete provenance the non-activating review card needs. Keep this
  * deliberately narrow: it exposes no processed or corrected text.
  */
-export type TrainingReviewPayload = { history_entry_id: number; file_name: string; transcription_text: string; training_review_duration_seconds: number }
+export type TrainingReviewPayload = { history_entry_id: number;
+/**
+ * Native overlay generation used to reject stale semantic commands.
+ */
+review_generation: number; file_name: string; transcription_text: string; training_review_duration_seconds: number }
 export type TrainingReviewStatus = "not_requested" | "pending" | "timeout_assumed_correct" | "explicitly_correct" | "corrected" | "excluded" | "completed"
 export type TrainingStorageSummary = { candidate_count: number;
 /**

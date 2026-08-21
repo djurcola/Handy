@@ -284,8 +284,20 @@
           "start": "Start",
           "skip": "Skip / Next",
           "stop": "Stop",
+          "sessionActive": "Session active",
+          "sessionInactive": "Session inactive",
+          "sessionComplete": "Session complete",
           "lastSuccess": "Last capture",
-          "lastFailure": "Last capture failed"
+          "lastFailure": "Last capture failed",
+          "failureReason": {
+            "audioPersistence": "The recording could not be saved.",
+            "transcription": "The recording could not be transcribed.",
+            "emptyTranscription": "No speech was detected in the recording.",
+            "historyPersistence": "The capture could not be added to history.",
+            "sessionState": "The custom-reading session state could not be updated.",
+            "busy": "Another custom-reading capture is already in progress.",
+            "unknown": "The custom-reading capture failed."
+          }
         }
       },
       "experimentalToggle": {
