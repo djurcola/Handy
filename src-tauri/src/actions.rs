@@ -491,6 +491,20 @@ impl ShortcutAction for TranscribeAction {
             }
         };
 
+        let settings = get_settings(app);
+        if crate::training_paste::should_reject_new_capture(
+            settings.training_mode_enabled,
+            custom_capture_reserved.is_some(),
+            crate::overlay::has_pending_training_review(),
+        ) {
+            warn!("Recording rejected while a training review is awaiting paste");
+            let _ = app.emit(
+                "transcription-error",
+                "Finish the current training review before starting another recording.",
+            );
+            return;
+        }
+
         // Load model in the background
         let tm = app.state::<Arc<TranscriptionManager>>();
         let rm = app.state::<Arc<AudioRecordingManager>>();
@@ -513,7 +527,6 @@ impl ShortcutAction for TranscribeAction {
 
         // Get the microphone mode to determine audio feedback timing
         let plan_started = Instant::now();
-        let settings = get_settings(app);
         let is_always_on = settings.always_on_microphone;
 
         let selected_model_info = app
@@ -990,58 +1003,95 @@ impl ShortcutAction for TranscribeAction {
                             let training_review_duration_seconds =
                                 get_settings(&ah).training_review_duration_seconds;
 
-                            if processed.final_text.is_empty() {
-                                utils::hide_recording_overlay(&ah);
-                                change_tray_icon(&ah, TrayIconState::Idle);
-                            } else {
-                                let ah_clone = ah.clone();
-                                let paste_time = Instant::now();
-                                let final_text = processed.final_text;
-                                let rm_for_paste = Arc::clone(&rm);
-                                let review_payload = review_entry.map(|entry| {
-                                    crate::overlay::TrainingReviewPayload {
-                                        history_entry_id: entry.id,
-                                        review_generation: 0,
-                                        file_name: entry.file_name,
-                                        transcription_text: entry.transcription_text,
-                                        training_review_duration_seconds,
-                                    }
+                            let review_payload =
+                                review_entry.map(|entry| crate::overlay::TrainingReviewPayload {
+                                    history_entry_id: entry.id,
+                                    review_generation: 0,
+                                    file_name: entry.file_name,
+                                    transcription_text: entry.transcription_text,
+                                    training_review_duration_seconds,
                                 });
-                                ah.run_on_main_thread(move || {
-                                    if rm_for_paste.was_cancelled_since(cancel_generation) {
-                                        debug!("Transcription operation cancelled before paste");
-                                        utils::hide_recording_overlay(&ah_clone);
-                                        change_tray_icon(&ah_clone, TrayIconState::Idle);
-                                        return;
-                                    }
+                            let delivery = crate::training_paste::capture_delivery(
+                                training_mode_enabled,
+                                review_payload.is_some(),
+                                processed.final_text.is_empty(),
+                            );
 
-                                    match utils::paste(final_text, ah_clone.clone()) {
-                                        Ok(()) => debug!(
-                                            "Text pasted successfully in {:?}",
-                                            paste_time.elapsed()
-                                        ),
-                                        Err(e) => {
-                                            error!("Failed to paste transcription: {}", e);
-                                            let _ = ah_clone.emit("paste-error", ());
-                                        }
+                            match delivery {
+                                crate::training_paste::CaptureDelivery::Suppress => {
+                                    if training_mode_enabled {
+                                        error!(
+                                            "Training review could not be established; output was not pasted"
+                                        );
+                                        let _ = ah.emit("paste-error", ());
                                     }
-                                    // Review is scheduled strictly after the existing
-                                    // paste attempt has returned, including failures.
-                                    // It never participates in, retries, or delays paste.
-                                    if let Some(payload) = review_payload {
+                                    utils::hide_recording_overlay(&ah);
+                                    change_tray_icon(&ah, TrayIconState::Idle);
+                                }
+                                crate::training_paste::CaptureDelivery::DeferredReview => {
+                                    let payload = review_payload.expect(
+                                        "deferred review requires a persisted training candidate",
+                                    );
+                                    let ah_clone = ah.clone();
+                                    let rm_for_review = Arc::clone(&rm);
+                                    ah.run_on_main_thread(move || {
+                                        if rm_for_review.was_cancelled_since(cancel_generation) {
+                                            debug!(
+                                                "Transcription operation cancelled before training review"
+                                            );
+                                            utils::hide_recording_overlay(&ah_clone);
+                                            change_tray_icon(&ah_clone, TrayIconState::Idle);
+                                            return;
+                                        }
+
                                         crate::overlay::show_training_review_overlay(
                                             &ah_clone, payload,
                                         );
-                                    } else {
+                                        change_tray_icon(&ah_clone, TrayIconState::Idle);
+                                    })
+                                    .unwrap_or_else(|e| {
+                                        error!(
+                                            "Failed to queue deferred training review: {:?}",
+                                            e
+                                        );
+                                        utils::hide_recording_overlay(&ah);
+                                        change_tray_icon(&ah, TrayIconState::Idle);
+                                    });
+                                }
+                                crate::training_paste::CaptureDelivery::ImmediatePaste => {
+                                    let ah_clone = ah.clone();
+                                    let paste_time = Instant::now();
+                                    let final_text = processed.final_text;
+                                    let rm_for_paste = Arc::clone(&rm);
+                                    ah.run_on_main_thread(move || {
+                                        if rm_for_paste.was_cancelled_since(cancel_generation) {
+                                            debug!(
+                                                "Transcription operation cancelled before paste"
+                                            );
+                                            utils::hide_recording_overlay(&ah_clone);
+                                            change_tray_icon(&ah_clone, TrayIconState::Idle);
+                                            return;
+                                        }
+
+                                        match utils::paste(final_text, ah_clone.clone()) {
+                                            Ok(()) => debug!(
+                                                "Text pasted successfully in {:?}",
+                                                paste_time.elapsed()
+                                            ),
+                                            Err(e) => {
+                                                error!("Failed to paste transcription: {}", e);
+                                                let _ = ah_clone.emit("paste-error", ());
+                                            }
+                                        }
                                         utils::hide_recording_overlay(&ah_clone);
-                                    }
-                                    change_tray_icon(&ah_clone, TrayIconState::Idle);
-                                })
-                                .unwrap_or_else(|e| {
-                                    error!("Failed to run paste on main thread: {:?}", e);
-                                    utils::hide_recording_overlay(&ah);
-                                    change_tray_icon(&ah, TrayIconState::Idle);
-                                });
+                                        change_tray_icon(&ah_clone, TrayIconState::Idle);
+                                    })
+                                    .unwrap_or_else(|e| {
+                                        error!("Failed to run paste on main thread: {:?}", e);
+                                        utils::hide_recording_overlay(&ah);
+                                        change_tray_icon(&ah, TrayIconState::Idle);
+                                    });
+                                }
                             }
                         }
                         Err(err) => {

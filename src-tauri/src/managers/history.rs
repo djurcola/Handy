@@ -671,6 +671,25 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    pub fn save_training_correction_if_pending(
+        &self,
+        id: i64,
+        corrected_verbatim: String,
+    ) -> Result<()> {
+        let mut conn = self.get_connection()?;
+        let (entry, changed) = Self::transition_training_candidate_with_conn(
+            &mut conn,
+            id,
+            "corrected",
+            Some(&corrected_verbatim),
+        )?;
+        let entry = Self::require_pending_transition(entry, changed, "correct training review")?;
+        if let Err(e) = (HistoryUpdatePayload::Updated { entry }).emit(&self.app_handle) {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+        Ok(())
+    }
+
     /// Update the review classification and saved training label for a candidate.
     ///
     /// Unlike the short-lived overlay actions, this editor may reopen a candidate
@@ -722,6 +741,21 @@ impl HistoryManager {
             }
         }
         Ok(entry)
+    }
+
+    pub fn explicitly_confirm_pending_training_candidate(&self, id: i64) -> Result<()> {
+        let mut conn = self.get_connection()?;
+        let (entry, changed) = Self::transition_training_candidate_with_conn(
+            &mut conn,
+            id,
+            "explicitly_correct",
+            None,
+        )?;
+        let entry = Self::require_pending_transition(entry, changed, "confirm training review")?;
+        if let Err(e) = (HistoryUpdatePayload::Updated { entry }).emit(&self.app_handle) {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+        Ok(())
     }
 
     /// Exclusion retains both the history row and WAV; normal retention/deletion
@@ -821,6 +855,22 @@ impl HistoryManager {
         ).optional()?.ok_or_else(|| anyhow!("History entry {} not found", id))?;
         transaction.commit()?;
         Ok((entry, changed > 0))
+    }
+
+    fn require_pending_transition(
+        entry: HistoryEntry,
+        changed: bool,
+        action: &str,
+    ) -> Result<HistoryEntry> {
+        if !changed {
+            return Err(anyhow!(
+                "Cannot {}: training candidate {} is no longer pending ({})",
+                action,
+                entry.id,
+                entry.review_status
+            ));
+        }
+        Ok(entry)
     }
 
     fn mark_training_review_timeout_with_conn(
@@ -1895,6 +1945,30 @@ mod tests {
             TrainingReviewStatus::TimeoutAssumedCorrect
         );
         assert!(entry.reviewed_at.is_some());
+    }
+
+    #[test]
+    fn unchanged_training_transition_cannot_authorize_paste() {
+        let mut conn = setup_conn();
+        insert_entry(&conn, 100, "candidate", None);
+        conn.execute(
+            "UPDATE transcription_history SET training_candidate = 1, review_status = 'excluded' WHERE id = 1",
+            [],
+        )
+        .expect("exclude candidate before stale confirmation");
+
+        let (entry, changed) = HistoryManager::transition_training_candidate_with_conn(
+            &mut conn,
+            1,
+            "explicitly_correct",
+            None,
+        )
+        .expect("read stale candidate");
+
+        let error =
+            HistoryManager::require_pending_transition(entry, changed, "confirm training review")
+                .expect_err("unchanged transition must fail closed");
+        assert!(error.to_string().contains("no longer pending"));
     }
 
     #[test]

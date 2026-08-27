@@ -761,8 +761,10 @@
       "cancel": "Cancel",
       "exclude": "Exclude",
       "confirmCorrect": "Confirm correct",
+      "retryPaste": "Retry paste",
       "correctionRequired": "Enter a non-empty training label.",
-      "actionFailed": "This training review could not be completed. No status change was assumed."
+      "actionFailed": "This training review could not be completed. No status change was assumed.",
+      "pasteRetryRequired": "The review was saved, but paste did not complete. Retry paste."
     }
   },
   "secureInput": {

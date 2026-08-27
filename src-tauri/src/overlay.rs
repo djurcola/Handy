@@ -299,6 +299,7 @@ struct OverlayOwnerState {
     generation: u64,
     mode: OverlayOwnerMode,
     active_review: Option<ReviewIdentity>,
+    training_paste: crate::training_paste::TrainingPasteState,
     /// Revision of the last successfully linearized native state (including a
     /// completed fail-closed cleanup state).
     applied_revision: u64,
@@ -316,6 +317,7 @@ impl Default for OverlayOwnerState {
             generation: 0,
             mode: OverlayOwnerMode::Hidden,
             active_review: None,
+            training_paste: crate::training_paste::TrainingPasteState::new(),
             applied_revision: 0,
             focus_return: None,
             cleanup_focus_return: None,
@@ -359,6 +361,8 @@ impl OverlayOwnerState {
         review_entry_id: Option<i64>,
         generation: u64,
     ) {
+        self.training_paste.discard_all();
+        TRAINING_REVIEW_PENDING.store(false, Ordering::Release);
         self.generation = generation;
         self.mode = OverlayOwnerMode::Visible(state);
         self.active_review = if state == OverlayVisibleState::Review {
@@ -374,6 +378,8 @@ impl OverlayOwnerState {
     }
 
     fn commit_fading(&mut self, generation: u64) {
+        self.training_paste.discard_all();
+        TRAINING_REVIEW_PENDING.store(false, Ordering::Release);
         self.generation = generation;
         self.mode = OverlayOwnerMode::Fading;
         self.active_review = None;
@@ -382,6 +388,8 @@ impl OverlayOwnerState {
     }
 
     fn commit_terminal_hidden(&mut self, generation: u64) {
+        self.training_paste.discard_all();
+        TRAINING_REVIEW_PENDING.store(false, Ordering::Release);
         self.generation = generation;
         self.mode = OverlayOwnerMode::Hidden;
         self.active_review = None;
@@ -1123,6 +1131,15 @@ fn execute_visible_transition<N: OverlayNativeAdapter>(
     let review_entry_id = review_payload
         .as_ref()
         .map(|payload| payload.history_entry_id);
+    let pending_review_paste = review_payload.as_ref().map(|payload| {
+        (
+            crate::training_paste::TrainingPasteIdentity {
+                history_entry_id: payload.history_entry_id,
+                review_generation: generation,
+            },
+            payload.transcription_text.clone(),
+        )
+    });
     let focus_return = owner.focus_return_for_release();
 
     if let Err(error) = native.set_focusable(false) {
@@ -1205,6 +1222,10 @@ fn execute_visible_transition<N: OverlayNativeAdapter>(
     // No native work occurs while that short critical section is held.
     if let Err(error) = request.commit(owner, |owner| {
         owner.commit_visible(state, review_entry_id, generation);
+        if let Some((identity, immutable_text)) = pending_review_paste {
+            owner.training_paste.replace(identity, immutable_text);
+            TRAINING_REVIEW_PENDING.store(true, Ordering::Release);
+        }
         Ok(())
     }) {
         return visible_transition_failure(native, focus_return.as_ref(), error);
@@ -1356,6 +1377,190 @@ fn execute_restore_transition<N: OverlayNativeAdapter>(
         return visible_transition_failure(native, focus_return.as_ref(), error);
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrainingReviewDecision {
+    Confirm,
+    Corrected(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrainingReviewActionOutcome {
+    Completed,
+    RetryRequired,
+}
+
+fn training_review_failure_outcome(
+    owner: &OverlayOwnerState,
+    identity: ReviewIdentity,
+) -> Option<TrainingReviewActionOutcome> {
+    let paste_identity = crate::training_paste::TrainingPasteIdentity {
+        history_entry_id: identity.entry_id,
+        review_generation: identity.generation,
+    };
+    match owner.training_paste.confirm_plan(paste_identity).ok()? {
+        crate::training_paste::ConfirmPlan::DismissOnly => {
+            Some(TrainingReviewActionOutcome::RetryRequired)
+        }
+        crate::training_paste::ConfirmPlan::RetryPaste
+            if owner.mode == OverlayOwnerMode::Visible(OverlayVisibleState::Review) =>
+        {
+            Some(TrainingReviewActionOutcome::RetryRequired)
+        }
+        crate::training_paste::ConfirmPlan::PersistThenPaste
+        | crate::training_paste::ConfirmPlan::RetryPaste => None,
+    }
+}
+
+fn execute_training_review_decision<N, Persist, Paste>(
+    owner: &mut OverlayOwnerState,
+    native: &mut N,
+    request: OverlayRequest<'_>,
+    identity: ReviewIdentity,
+    decision: TrainingReviewDecision,
+    persist: Persist,
+    paste: Paste,
+) -> Result<u64, OverlayTransitionError>
+where
+    N: OverlayNativeAdapter,
+    Persist: FnOnce() -> Result<(), String>,
+    Paste: FnOnce(String, &N) -> Result<(), String>,
+{
+    check_request_revision(request)?;
+    if !owner.is_active_review(identity) {
+        return Err(OverlayTransitionError::new(
+            "Training review is no longer active",
+        ));
+    }
+    let paste_identity = crate::training_paste::TrainingPasteIdentity {
+        history_entry_id: identity.entry_id,
+        review_generation: identity.generation,
+    };
+    let plan = owner
+        .training_paste
+        .confirm_plan(paste_identity)
+        .map_err(|error| OverlayTransitionError::new(error.to_string()))?;
+
+    if plan == crate::training_paste::ConfirmPlan::PersistThenPaste {
+        persist().map_err(OverlayTransitionError::new)?;
+        match decision {
+            TrainingReviewDecision::Confirm => owner
+                .training_paste
+                .mark_confirm_persisted(paste_identity)
+                .map_err(|error| OverlayTransitionError::new(error.to_string()))?,
+            TrainingReviewDecision::Corrected(corrected_text) => owner
+                .training_paste
+                .mark_correction_persisted(paste_identity, corrected_text)
+                .map_err(|error| OverlayTransitionError::new(error.to_string()))?,
+        };
+    }
+
+    let focus_return = owner.focus_return_for_release();
+    if plan != crate::training_paste::ConfirmPlan::DismissOnly {
+        if let Err(error) = native.set_focusable(false) {
+            return visible_transition_failure(
+                native,
+                focus_return.as_ref(),
+                format!("Failed to restore recording overlay non-focusability: {error}"),
+            );
+        }
+        if let Err(error) = native.release_focus(focus_return.as_ref()) {
+            return visible_transition_failure(
+                native,
+                focus_return.as_ref(),
+                format!("Failed to release recording overlay focus: {error}"),
+            );
+        }
+        if let Err(error) = check_request_revision(request) {
+            return visible_transition_failure(native, focus_return.as_ref(), error);
+        }
+        if let Err(error) = native.set_ignore_cursor_events(false) {
+            return visible_transition_failure(
+                native,
+                focus_return.as_ref(),
+                format!("Failed to restore recording overlay cursor input: {error}"),
+            );
+        }
+        if let Err(error) = native.prepare_visible(OverlayVisibleState::Review) {
+            return visible_transition_failure(
+                native,
+                focus_return.as_ref(),
+                format!("Failed to prepare training review before paste: {error}"),
+            );
+        }
+        if let Err(error) = native.show() {
+            return visible_transition_failure(
+                native,
+                focus_return.as_ref(),
+                format!("Failed to restore training review before paste: {error}"),
+            );
+        }
+        if let Err(error) = check_request_revision(request) {
+            return visible_transition_failure(native, focus_return.as_ref(), error);
+        }
+
+        let text = owner
+            .training_paste
+            .text_for_paste(paste_identity)
+            .map_err(|error| OverlayTransitionError::new(error.to_string()))?
+            .to_string();
+        if let Err(error) = paste(text, native) {
+            owner
+                .training_paste
+                .mark_paste_failed(paste_identity)
+                .map_err(|state_error| OverlayTransitionError::new(state_error.to_string()))?;
+            request.commit(owner, |owner| {
+                if !owner.is_active_review(identity) {
+                    return Err("Training review was replaced after paste failure".to_string());
+                }
+                owner.set_review_display_mode(identity)?;
+                Ok(())
+            })?;
+            return Err(OverlayTransitionError::new(format!(
+                "Failed to paste reviewed transcription: {error}"
+            )));
+        }
+        owner
+            .training_paste
+            .mark_paste_succeeded(paste_identity)
+            .map_err(|error| OverlayTransitionError::new(error.to_string()))?;
+    }
+
+    if let Err(error) = native.set_ignore_cursor_events(true) {
+        return visible_transition_failure(
+            native,
+            focus_return.as_ref(),
+            format!("Failed to disable recording overlay cursor input: {error}"),
+        );
+    }
+    if let Err(error) = check_request_revision(request) {
+        return visible_transition_failure(native, focus_return.as_ref(), error);
+    }
+    if let Err(error) = native.emit_fade() {
+        return visible_transition_failure(
+            native,
+            focus_return.as_ref(),
+            format!("Failed to emit recording overlay fade: {error}"),
+        );
+    }
+    if let Err(error) = check_request_revision(request) {
+        return visible_transition_failure(native, focus_return.as_ref(), error);
+    }
+
+    let fading_generation = owner.next_generation();
+    request.commit(owner, |owner| {
+        if !owner.is_active_review(identity) {
+            return Err("Training review was replaced before dismissal".to_string());
+        }
+        owner
+            .training_paste
+            .mark_dismiss_succeeded(paste_identity)
+            .map_err(|error| error.to_string())?;
+        owner.commit_fading(fading_generation);
+        Ok(fading_generation)
+    })
 }
 
 fn execute_dismiss_transition<N: OverlayNativeAdapter>(
@@ -1539,6 +1744,12 @@ thread_local! {
     static OVERLAY_OWNER: RefCell<OverlayOwnerState> = RefCell::new(OverlayOwnerState::default());
 }
 
+static TRAINING_REVIEW_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_pending_training_review() -> bool {
+    TRAINING_REVIEW_PENDING.load(Ordering::Acquire)
+}
+
 fn with_overlay_owner<R>(operation: impl FnOnce(&mut OverlayOwnerState) -> R) -> R {
     OVERLAY_OWNER.with(|owner| operation(&mut owner.borrow_mut()))
 }
@@ -1581,7 +1792,7 @@ fn admit_semantic_revision(
 /// before `mutation`, so a database transaction can never hold it.
 fn authorize_training_review_timeout_state<T>(
     gate: &Mutex<OverlayRevisionGate>,
-    owner: &OverlayOwnerState,
+    owner: &mut OverlayOwnerState,
     identity: ReviewIdentity,
     mutation: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
@@ -1595,7 +1806,10 @@ fn authorize_training_review_timeout_state<T>(
         }
     }
 
-    mutation()
+    let result = mutation()?;
+    owner.training_paste.discard_all();
+    TRAINING_REVIEW_PENDING.store(false, Ordering::Release);
+    Ok(result)
 }
 
 /// Main-thread authorization seam for timeout provenance. Callers must invoke
@@ -1611,11 +1825,8 @@ pub fn authorize_training_review_timeout<T>(
         generation: review_generation,
     };
     with_overlay_owner(|owner| {
-        authorize_training_review_timeout_state(&OVERLAY_REVISION_GATE, owner, identity, || {
-            Ok::<(), String>(())
-        })
-    })?;
-    mutation()
+        authorize_training_review_timeout_state(&OVERLAY_REVISION_GATE, owner, identity, mutation)
+    })
 }
 
 fn cancel_overlay_operation(operation: &OverlayOperationState) -> OperationCancellationOutcome {
@@ -3350,6 +3561,139 @@ async fn run_overlay_operation_on_main(
     }
 }
 
+fn execute_training_review_decision_on_main<Persist>(
+    app_handle: &AppHandle,
+    identity: ReviewIdentity,
+    decision: TrainingReviewDecision,
+    operation: &OverlayOperationState,
+    persist: Persist,
+) -> Result<TrainingReviewActionOutcome, String>
+where
+    Persist: FnOnce() -> Result<(), String>,
+{
+    let revision = with_overlay_owner(|owner| {
+        admit_semantic_revision(&OVERLAY_REVISION_GATE, owner, identity, operation)
+    })?;
+    let request = OverlayRequest::semantic(&OVERLAY_REVISION_GATE, revision, operation);
+    let overlay_window = match app_handle.get_webview_window("recording_overlay") {
+        Some(window) => window,
+        None => {
+            with_overlay_owner(|owner| {
+                request.settle_failure(
+                    owner,
+                    true,
+                    None,
+                    CleanupSettlementIntent::PreserveRetryableState,
+                )
+            });
+            return Err("Recording overlay window is unavailable".to_string());
+        }
+    };
+    let mut native = match DirectOverlayNative::new(
+        app_handle,
+        &overlay_window,
+        Some(OverlayVisibleState::Review),
+    ) {
+        Ok(native) => native,
+        Err(error) => {
+            with_overlay_owner(|owner| {
+                request.settle_failure(
+                    owner,
+                    true,
+                    None,
+                    CleanupSettlementIntent::PreserveRetryableState,
+                )
+            });
+            return Err(error);
+        }
+    };
+    let paste_handle = app_handle.clone();
+    let result = with_overlay_owner(|owner| {
+        let result = execute_training_review_decision(
+            owner,
+            &mut native,
+            request,
+            identity,
+            decision,
+            persist,
+            move |text, _native| crate::utils::paste(text, paste_handle),
+        );
+        if let Err(error) = &result {
+            settle_transition_error(owner, request, error);
+        }
+        result
+    });
+    let failure_outcome = result
+        .as_ref()
+        .err()
+        .and_then(|_| with_overlay_owner(|owner| training_review_failure_outcome(owner, identity)));
+    match finalize_overlay_transition(app_handle, revision, result) {
+        Ok(fading_generation) => {
+            schedule_generation_guarded_hide(app_handle, revision, fading_generation);
+            Ok(TrainingReviewActionOutcome::Completed)
+        }
+        Err(error) => failure_outcome.ok_or(error),
+    }
+}
+
+pub(crate) async fn run_training_review_decision<Persist>(
+    app_handle: AppHandle,
+    entry_id: i64,
+    review_generation: u64,
+    decision: TrainingReviewDecision,
+    persist: Persist,
+) -> Result<TrainingReviewActionOutcome, String>
+where
+    Persist: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    let identity = ReviewIdentity {
+        entry_id,
+        generation: review_generation,
+    };
+    let operation = Arc::new(OverlayOperationState::default());
+    let mut cancellation = OverlayOperationCancellation::new(operation.clone());
+    let closure_operation = operation.clone();
+    let handle = app_handle.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    if let Err(error) = app_handle.run_on_main_thread(move || {
+        let result = execute_training_review_decision_on_main(
+            &handle,
+            identity,
+            decision,
+            &closure_operation,
+            persist,
+        );
+        if let Err(Err(error)) = sender.send(result) {
+            log::error!("Training review paste completed after caller cancellation: {error}");
+        }
+    }) {
+        let _ = cancellation.cancel();
+        log_unavailable_main_thread_fail_safe(&format!(
+            "failed to queue training review paste: {error}"
+        ));
+        return Err(format!("Failed to queue training review paste: {error}"));
+    }
+
+    match tokio::time::timeout(Duration::from_secs(2), receiver).await {
+        Ok(Ok(result)) => {
+            cancellation.disarm();
+            result
+        }
+        Ok(Err(_)) => match cancellation.cancel() {
+            OperationCancellationOutcome::AlreadyCommitted => {
+                Ok(TrainingReviewActionOutcome::Completed)
+            }
+            _ => Err("Training review paste was cancelled".to_string()),
+        },
+        Err(_) => match cancellation.cancel() {
+            OperationCancellationOutcome::AlreadyCommitted => {
+                Ok(TrainingReviewActionOutcome::Completed)
+            }
+            _ => Err("Training review paste timed out".to_string()),
+        },
+    }
+}
+
 /// Activate the editor only for the currently displayed review entry.
 #[tauri::command]
 #[specta::specta]
@@ -3556,6 +3900,7 @@ mod tests {
         fail_pointer_accept: bool,
         fail_cursor_ignore: bool,
         fail_prepare: bool,
+        fail_emit_payload: bool,
         fail_fade: bool,
         fail_hide: bool,
         fail_hide_once: bool,
@@ -3617,6 +3962,9 @@ mod tests {
 
         fn emit_review_payload(&mut self, _payload: &TrainingReviewPayload) -> Result<(), String> {
             self.calls.push("emit-payload".to_string());
+            if self.fail_emit_payload {
+                return Err("payload emission failure".to_string());
+            }
             Ok(())
         }
 
@@ -3679,6 +4027,379 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn review_commit_installs_pending_paste() {
+        let gate = test_gate(0);
+        let revision = lock_revision_gate(&gate).reserve_request();
+        let mut owner = OverlayOwnerState::default();
+        let mut native = RecordingNative::default();
+        let exact_text = " exact immutable model output\n";
+        let mut payload = review_payload(41);
+        payload.transcription_text = exact_text.to_string();
+
+        execute_visible_transition(
+            &mut owner,
+            &mut native,
+            request(&gate, revision),
+            OverlayVisibleState::Review,
+            Some(&mut payload),
+        )
+        .unwrap();
+
+        let identity = crate::training_paste::TrainingPasteIdentity {
+            history_entry_id: 41,
+            review_generation: payload.review_generation,
+        };
+        assert_eq!(
+            owner.training_paste.confirm_plan(identity),
+            Ok(crate::training_paste::ConfirmPlan::PersistThenPaste)
+        );
+        owner
+            .training_paste
+            .mark_confirm_persisted(identity)
+            .unwrap();
+        assert_eq!(
+            owner.training_paste.text_for_paste(identity),
+            Ok(exact_text)
+        );
+        assert_eq!(
+            owner.active_review.unwrap().generation,
+            payload.review_generation
+        );
+    }
+
+    #[test]
+    fn failed_review_payload_emission_does_not_install_pending_paste() {
+        let gate = test_gate(0);
+        let revision = lock_revision_gate(&gate).reserve_request();
+        let mut owner = OverlayOwnerState::default();
+        let mut native = RecordingNative {
+            fail_emit_payload: true,
+            ..Default::default()
+        };
+        let mut payload = review_payload(41);
+
+        assert!(execute_visible_transition(
+            &mut owner,
+            &mut native,
+            request(&gate, revision),
+            OverlayVisibleState::Review,
+            Some(&mut payload),
+        )
+        .is_err());
+
+        assert!(!owner.training_paste.has_pending());
+    }
+
+    #[test]
+    fn terminal_owner_commits_discard_pending_paste() {
+        for terminal in ["non-review", "fading", "hidden"] {
+            let mut owner = OverlayOwnerState::default();
+            let identity = crate::training_paste::TrainingPasteIdentity {
+                history_entry_id: 41,
+                review_generation: 1,
+            };
+            owner
+                .training_paste
+                .replace(identity, "must never survive terminal state".to_string());
+
+            match terminal {
+                "non-review" => owner.commit_visible(
+                    OverlayVisibleState::Recording,
+                    None,
+                    owner.next_generation(),
+                ),
+                "fading" => owner.commit_fading(owner.next_generation()),
+                "hidden" => owner.commit_terminal_hidden(owner.next_generation()),
+                _ => unreachable!(),
+            }
+
+            assert!(!owner.training_paste.has_pending(), "terminal={terminal}");
+        }
+    }
+
+    #[test]
+    fn overlay_owner_debug_redacts_pending_transcription() {
+        let mut owner = OverlayOwnerState::default();
+        let distinctive = "owner debug must not contain this transcription";
+        owner.training_paste.replace(
+            crate::training_paste::TrainingPasteIdentity {
+                history_entry_id: 41,
+                review_generation: 1,
+            },
+            distinctive.to_string(),
+        );
+
+        assert!(!format!("{owner:?}").contains(distinctive));
+    }
+
+    #[test]
+    fn confirm_persists_restores_focus_pastes_exact_text_and_dismisses() {
+        let gate = test_gate(1);
+        let (mut owner, review_identity) = active_review_state(41, OverlayOwnerMode::ReviewEdit);
+        let paste_identity = crate::training_paste::TrainingPasteIdentity {
+            history_entry_id: review_identity.entry_id,
+            review_generation: review_identity.generation,
+        };
+        let exact_text = " exact immutable model output\n";
+        owner
+            .training_paste
+            .replace(paste_identity, exact_text.to_string());
+        let operation = OverlayOperationState::default();
+        let revision = admit_semantic_revision(&gate, &owner, review_identity, &operation).unwrap();
+        let request = semantic_request(&gate, revision, &operation);
+        let mut native = RecordingNative {
+            focus_owned: true,
+            ..Default::default()
+        };
+        let mut persistence_calls = 0;
+        let mut pasted_text = None;
+
+        let fading_generation = execute_training_review_decision(
+            &mut owner,
+            &mut native,
+            request,
+            review_identity,
+            TrainingReviewDecision::Confirm,
+            || {
+                persistence_calls += 1;
+                Ok(())
+            },
+            |text, native| {
+                assert!(native.calls.starts_with(&[
+                    "focusable(false)".to_string(),
+                    "release-focus(41)".to_string(),
+                    "cursor-ignore(false)".to_string(),
+                    "prepare(review)".to_string(),
+                    "show".to_string(),
+                ]));
+                pasted_text = Some(text);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(persistence_calls, 1);
+        assert_eq!(pasted_text.as_deref(), Some(exact_text));
+        assert_eq!(owner.mode, OverlayOwnerMode::Fading);
+        assert_eq!(owner.generation, fading_generation);
+        assert!(!owner.training_paste.has_pending());
+        assert!(native
+            .calls
+            .ends_with(&["cursor-ignore(true)".to_string(), "fade".to_string(),]));
+        assert!(!native.focus_owned);
+    }
+
+    #[test]
+    fn rejected_stale_persistence_never_pastes_or_consumes_pending_text() {
+        let gate = test_gate(1);
+        let (mut owner, review_identity) =
+            active_review_state(41, OverlayOwnerMode::Visible(OverlayVisibleState::Review));
+        let paste_identity = crate::training_paste::TrainingPasteIdentity {
+            history_entry_id: review_identity.entry_id,
+            review_generation: review_identity.generation,
+        };
+        owner
+            .training_paste
+            .replace(paste_identity, "must remain held".to_string());
+        let operation = OverlayOperationState::default();
+        let revision = admit_semantic_revision(&gate, &owner, review_identity, &operation).unwrap();
+        let request = semantic_request(&gate, revision, &operation);
+        let mut native = RecordingNative::default();
+        let mut paste_calls = 0;
+
+        let result = execute_training_review_decision(
+            &mut owner,
+            &mut native,
+            request,
+            review_identity,
+            TrainingReviewDecision::Confirm,
+            || Err("training candidate is no longer pending".to_string()),
+            |_text, _native| {
+                paste_calls += 1;
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(paste_calls, 0);
+        assert_eq!(
+            owner.training_paste.confirm_plan(paste_identity),
+            Ok(crate::training_paste::ConfirmPlan::PersistThenPaste)
+        );
+        assert_eq!(
+            owner.mode,
+            OverlayOwnerMode::Visible(OverlayVisibleState::Review)
+        );
+        assert!(native.calls.is_empty());
+    }
+
+    #[test]
+    fn correction_persists_then_pastes_only_exact_corrected_text() {
+        let gate = test_gate(1);
+        let (mut owner, review_identity) = active_review_state(41, OverlayOwnerMode::ReviewEdit);
+        let paste_identity = crate::training_paste::TrainingPasteIdentity {
+            history_entry_id: review_identity.entry_id,
+            review_generation: review_identity.generation,
+        };
+        let original = "immutable model output";
+        let corrected = "exact corrected output\n";
+        owner
+            .training_paste
+            .replace(paste_identity, original.to_string());
+        let operation = OverlayOperationState::default();
+        let revision = admit_semantic_revision(&gate, &owner, review_identity, &operation).unwrap();
+        let request = semantic_request(&gate, revision, &operation);
+        let mut native = RecordingNative {
+            focus_owned: true,
+            ..Default::default()
+        };
+        let mut persistence_calls = 0;
+        let mut pasted_text = None;
+
+        execute_training_review_decision(
+            &mut owner,
+            &mut native,
+            request,
+            review_identity,
+            TrainingReviewDecision::Corrected(corrected.to_string()),
+            || {
+                persistence_calls += 1;
+                Ok(())
+            },
+            |text, _native| {
+                pasted_text = Some(text);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(persistence_calls, 1);
+        assert_eq!(pasted_text.as_deref(), Some(corrected));
+        assert_ne!(pasted_text.as_deref(), Some(original));
+        assert_eq!(owner.mode, OverlayOwnerMode::Fading);
+        assert!(!owner.training_paste.has_pending());
+    }
+
+    #[test]
+    fn failed_confirm_paste_restores_display_and_retry_skips_persistence() {
+        let gate = test_gate(1);
+        let (mut owner, review_identity) = active_review_state(41, OverlayOwnerMode::ReviewEdit);
+        let paste_identity = crate::training_paste::TrainingPasteIdentity {
+            history_entry_id: review_identity.entry_id,
+            review_generation: review_identity.generation,
+        };
+        owner
+            .training_paste
+            .replace(paste_identity, "retry exact text".to_string());
+        let mut persistence_calls = 0;
+        let mut paste_calls = 0;
+
+        let first_operation = OverlayOperationState::default();
+        let first_revision =
+            admit_semantic_revision(&gate, &owner, review_identity, &first_operation).unwrap();
+        let first_request = semantic_request(&gate, first_revision, &first_operation);
+        let mut first_native = RecordingNative {
+            focus_owned: true,
+            ..Default::default()
+        };
+        let first_error = execute_training_review_decision(
+            &mut owner,
+            &mut first_native,
+            first_request,
+            review_identity,
+            TrainingReviewDecision::Confirm,
+            || {
+                persistence_calls += 1;
+                Ok(())
+            },
+            |_text, _native| {
+                paste_calls += 1;
+                Err("injected paste failure".to_string())
+            },
+        )
+        .unwrap_err();
+        settle_transition_error(&mut owner, first_request, &first_error);
+
+        assert_eq!(
+            owner.mode,
+            OverlayOwnerMode::Visible(OverlayVisibleState::Review)
+        );
+        assert_eq!(
+            owner.training_paste.confirm_plan(paste_identity),
+            Ok(crate::training_paste::ConfirmPlan::RetryPaste)
+        );
+
+        let retry_operation = OverlayOperationState::default();
+        let retry_revision =
+            admit_semantic_revision(&gate, &owner, review_identity, &retry_operation).unwrap();
+        let retry_request = semantic_request(&gate, retry_revision, &retry_operation);
+        let mut retry_native = RecordingNative::default();
+        execute_training_review_decision(
+            &mut owner,
+            &mut retry_native,
+            retry_request,
+            review_identity,
+            TrainingReviewDecision::Confirm,
+            || {
+                persistence_calls += 1;
+                Ok(())
+            },
+            |text, _native| {
+                paste_calls += 1;
+                assert_eq!(text, "retry exact text");
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(persistence_calls, 1);
+        assert_eq!(paste_calls, 2);
+        assert_eq!(owner.mode, OverlayOwnerMode::Fading);
+        assert!(!owner.training_paste.has_pending());
+    }
+
+    #[test]
+    fn retry_outcome_requires_restored_display_or_completed_paste() {
+        let (mut owner, review_identity) = active_review_state(41, OverlayOwnerMode::ReviewEdit);
+        let paste_identity = crate::training_paste::TrainingPasteIdentity {
+            history_entry_id: review_identity.entry_id,
+            review_generation: review_identity.generation,
+        };
+        owner
+            .training_paste
+            .replace(paste_identity, "held output".to_string());
+
+        assert_eq!(
+            training_review_failure_outcome(&owner, review_identity),
+            None
+        );
+        owner
+            .training_paste
+            .mark_confirm_persisted(paste_identity)
+            .unwrap();
+        assert_eq!(
+            training_review_failure_outcome(&owner, review_identity),
+            None
+        );
+
+        owner.set_review_display_mode(review_identity).unwrap();
+        assert_eq!(
+            training_review_failure_outcome(&owner, review_identity),
+            Some(TrainingReviewActionOutcome::RetryRequired)
+        );
+
+        owner
+            .training_paste
+            .mark_paste_succeeded(paste_identity)
+            .unwrap();
+        owner.mode = OverlayOwnerMode::ReviewEdit;
+        assert_eq!(
+            training_review_failure_outcome(&owner, review_identity),
+            Some(TrainingReviewActionOutcome::RetryRequired)
+        );
     }
 
     #[test]
@@ -3812,11 +4533,11 @@ mod tests {
     #[test]
     fn timeout_authorization_accepts_exact_active_review_without_pending_revision() {
         let gate = test_gate(1);
-        let (owner, identity) =
+        let (mut owner, identity) =
             active_review_state(7, OverlayOwnerMode::Visible(OverlayVisibleState::Review));
         let mut mutation_calls = 0;
 
-        let result = authorize_training_review_timeout_state(&gate, &owner, identity, || {
+        let result = authorize_training_review_timeout_state(&gate, &mut owner, identity, || {
             assert!(gate.try_lock().is_ok());
             mutation_calls += 1;
             Ok::<_, String>(())
@@ -3824,6 +4545,52 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         assert_eq!(mutation_calls, 1);
+    }
+
+    #[test]
+    fn successful_timeout_authorization_consumes_pending_paste_before_dismiss() {
+        let gate = test_gate(1);
+        let (mut owner, identity) =
+            active_review_state(7, OverlayOwnerMode::Visible(OverlayVisibleState::Review));
+        owner.training_paste.replace(
+            crate::training_paste::TrainingPasteIdentity {
+                history_entry_id: identity.entry_id,
+                review_generation: identity.generation,
+            },
+            "must never paste after timeout".to_string(),
+        );
+        assert!(owner.training_paste.has_pending());
+
+        authorize_training_review_timeout_state(
+            &gate,
+            &mut owner,
+            identity,
+            || Ok::<_, String>(()),
+        )
+        .expect("authorize exact timeout");
+
+        assert!(!owner.training_paste.has_pending());
+    }
+
+    #[test]
+    fn failed_timeout_persistence_preserves_pending_paste_for_retry() {
+        let gate = test_gate(1);
+        let (mut owner, identity) =
+            active_review_state(7, OverlayOwnerMode::Visible(OverlayVisibleState::Review));
+        owner.training_paste.replace(
+            crate::training_paste::TrainingPasteIdentity {
+                history_entry_id: identity.entry_id,
+                review_generation: identity.generation,
+            },
+            "retry after persistence failure".to_string(),
+        );
+
+        let result = authorize_training_review_timeout_state(&gate, &mut owner, identity, || {
+            Err::<(), _>("database unavailable".to_string())
+        });
+
+        assert_eq!(result, Err("database unavailable".to_string()));
+        assert!(owner.training_paste.has_pending());
     }
 
     #[test]
@@ -3873,10 +4640,11 @@ mod tests {
             };
             let mut mutation_calls = 0;
 
-            let result = authorize_training_review_timeout_state(&gate, &owner, identity, || {
-                mutation_calls += 1;
-                Ok::<_, String>(())
-            });
+            let result =
+                authorize_training_review_timeout_state(&gate, &mut owner, identity, || {
+                    mutation_calls += 1;
+                    Ok::<_, String>(())
+                });
 
             assert!(result.is_err(), "{case} must be rejected");
             assert_eq!(mutation_calls, 0, "{case} must not mutate history");

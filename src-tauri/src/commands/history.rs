@@ -223,6 +223,57 @@ pub async fn explicitly_confirm_training_candidate(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn confirm_training_review_and_paste(
+    app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    review_generation: u64,
+) -> Result<crate::overlay::TrainingReviewActionOutcome, String> {
+    let history_manager = Arc::clone(&history_manager);
+    crate::overlay::run_training_review_decision(
+        app,
+        id,
+        review_generation,
+        crate::overlay::TrainingReviewDecision::Confirm,
+        move || {
+            history_manager
+                .explicitly_confirm_pending_training_candidate(id)
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn correct_training_review_and_paste(
+    app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    review_generation: u64,
+    corrected_verbatim: String,
+) -> Result<crate::overlay::TrainingReviewActionOutcome, String> {
+    if corrected_verbatim.trim().is_empty() {
+        return Err("Training correction cannot be blank".to_string());
+    }
+    let history_manager = Arc::clone(&history_manager);
+    let value_to_persist = corrected_verbatim.clone();
+    crate::overlay::run_training_review_decision(
+        app,
+        id,
+        review_generation,
+        crate::overlay::TrainingReviewDecision::Corrected(corrected_verbatim),
+        move || {
+            history_manager
+                .save_training_correction_if_pending(id, value_to_persist)
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn exclude_training_candidate(
     _app: AppHandle,
     history_manager: State<'_, Arc<HistoryManager>>,

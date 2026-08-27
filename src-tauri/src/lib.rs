@@ -21,6 +21,7 @@ mod secure_input;
 mod settings;
 mod shortcut;
 mod signal_handle;
+mod training_paste;
 mod transcription_coordinator;
 mod tray;
 mod tray_i18n;
@@ -729,6 +730,8 @@ pub fn run(cli_args: CliArgs) {
             commands::history::save_training_correction,
             commands::history::update_training_candidate_review,
             commands::history::explicitly_confirm_training_candidate,
+            commands::history::confirm_training_review_and_paste,
+            commands::history::correct_training_review_and_paste,
             commands::history::exclude_training_candidate,
             overlay::activate_training_review_editor,
             overlay::restore_training_review_display,

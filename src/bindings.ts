@@ -1014,6 +1014,22 @@ async explicitlyConfirmTrainingCandidate(id: number) : Promise<Result<HistoryEnt
     else return { status: "error", error: e  as any };
 }
 },
+async confirmTrainingReviewAndPaste(id: number, reviewGeneration: number) : Promise<Result<TrainingReviewActionOutcome, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("confirm_training_review_and_paste", { id, reviewGeneration }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async correctTrainingReviewAndPaste(id: number, reviewGeneration: number, correctedVerbatim: string) : Promise<Result<TrainingReviewActionOutcome, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("correct_training_review_and_paste", { id, reviewGeneration, correctedVerbatim }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async excludeTrainingCandidate(id: number) : Promise<Result<HistoryEntry, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("exclude_training_candidate", { id }) };
@@ -1326,6 +1342,7 @@ export type StreamWorkKind = "transcribing" | "polishing"
 export type Theme = "system" | "light" | "dark"
 export type TrainingCaptureProfile = "assisted_train" | "unassisted_held_out"
 export type TrainingExportSummary = { output_path: string; exported_count: number; corrected_count: number; explicitly_correct_count: number; timeout_assumed_correct_count: number; duration_seconds: number; bytes: number; skipped_count: number }
+export type TrainingReviewActionOutcome = "completed" | "retry_required"
 /**
  * The complete provenance the non-activating review card needs. Keep this
  * deliberately narrow: it exposes no processed or corrected text.

@@ -32,11 +32,7 @@ import {
 } from "./recordingOverlayLifecycle";
 import { markReviewTimeout } from "./trainingReview";
 type OverlayState =
-  | "recording"
-  | "streaming"
-  | "transcribing"
-  | "processing"
-  | "review";
+  "recording" | "streaming" | "transcribing" | "processing" | "review";
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
@@ -75,6 +71,7 @@ const RecordingOverlay: React.FC = () => {
   const [reviewActionError, setReviewActionError] = useState(false);
   const [reviewActionPending, setReviewActionPending] = useState(false);
   const [reviewEditPending, setReviewEditPending] = useState(false);
+  const [reviewPasteRetry, setReviewPasteRetry] = useState(false);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -135,6 +132,7 @@ const RecordingOverlay: React.FC = () => {
         setReview(null);
         setReviewEditing(false);
         setReviewActionError(false);
+        setReviewPasteRetry(false);
         const generation = lifecycle.currentGeneration();
         const overlayState = event.payload as OverlayState;
         // Reset synchronously before settings I/O. A fast microphone can emit
@@ -197,6 +195,7 @@ const RecordingOverlay: React.FC = () => {
         setReview(null);
         setReviewEditing(false);
         setReviewActionError(false);
+        setReviewPasteRetry(false);
         setIsVisible(false);
         setCaptureReady(false);
       });
@@ -215,6 +214,7 @@ const RecordingOverlay: React.FC = () => {
           setReviewEditing(false);
           setReviewEditText(payload.transcription_text);
           setReviewActionError(false);
+          setReviewPasteRetry(false);
           setState("review");
           setIsVisible(true);
         },
@@ -448,8 +448,9 @@ const RecordingOverlay: React.FC = () => {
     setReviewPaused(true);
     setReviewActionError(false);
     try {
-      const result = await commands.saveTrainingCorrection(
+      const result = await commands.correctTrainingReviewAndPaste(
         entryId,
+        review.review_generation,
         reviewEditText,
       );
       if (
@@ -458,15 +459,27 @@ const RecordingOverlay: React.FC = () => {
       ) {
         return;
       }
-      if (
-        result.status !== "ok" ||
-        result.data.review_status !== "corrected" ||
-        result.data.corrected_verbatim !== reviewEditText ||
-        result.data.transcription_text !== review.transcription_text
-      ) {
-        throw new Error("Training correction was not persisted");
+      if (result.status !== "ok") {
+        throw new Error(result.error);
       }
-      await dismissReview(entryId);
+      if (result.data === "retry_required") {
+        reviewActionRequestedRef.current = null;
+        reviewEditorActivationRef.current = null;
+        setReviewActionPending(false);
+        setReviewEditing(false);
+        setReviewPasteRetry(true);
+        setReviewActionError(true);
+        setReviewPaused(true);
+        return;
+      }
+      invalidateReviewOperations();
+      reviewEntryIdRef.current = null;
+      setReviewPaused(true);
+      setReviewEditing(false);
+      setReviewPasteRetry(false);
+      setReviewActionError(false);
+      setReview(null);
+      setIsVisible(false);
     } catch (error) {
       console.error("Failed to save training correction:", error);
       // Keep the card and its direct provenance visible; never infer success
@@ -481,7 +494,12 @@ const RecordingOverlay: React.FC = () => {
         setReviewPaused(true);
       }
     }
-  }, [dismissReview, isCurrentReviewOperation, review, reviewEditText]);
+  }, [
+    invalidateReviewOperations,
+    isCurrentReviewOperation,
+    review,
+    reviewEditText,
+  ]);
 
   const excludeReview = useCallback(async () => {
     const lifecycle = overlayLifecycleRef.current;
@@ -619,21 +637,35 @@ const RecordingOverlay: React.FC = () => {
     setReviewPaused(true);
     setReviewActionError(false);
     try {
-      const result = await commands.explicitlyConfirmTrainingCandidate(entryId);
+      const result = await commands.confirmTrainingReviewAndPaste(
+        entryId,
+        review.review_generation,
+      );
       if (
         !isCurrentReviewOperation(operation, entryId) ||
         reviewActionRequestedRef.current !== operation
       ) {
         return;
       }
-      if (
-        result.status !== "ok" ||
-        result.data.review_status !== "explicitly_correct" ||
-        result.data.transcription_text !== review.transcription_text
-      ) {
-        throw new Error("Training confirmation was not persisted");
+      if (result.status !== "ok") {
+        throw new Error(result.error);
       }
-      await dismissReview(entryId);
+      if (result.data === "retry_required") {
+        reviewActionRequestedRef.current = null;
+        setReviewActionPending(false);
+        setReviewPasteRetry(true);
+        setReviewActionError(true);
+        setReviewPaused(true);
+        return;
+      }
+      invalidateReviewOperations();
+      reviewEntryIdRef.current = null;
+      setReviewPaused(true);
+      setReviewEditing(false);
+      setReviewPasteRetry(false);
+      setReviewActionError(false);
+      setReview(null);
+      setIsVisible(false);
     } catch (error) {
       console.error("Failed to confirm training review:", error);
       if (
@@ -646,7 +678,7 @@ const RecordingOverlay: React.FC = () => {
         setReviewPaused(true);
       }
     }
-  }, [dismissReview, isCurrentReviewOperation, review]);
+  }, [invalidateReviewOperations, isCurrentReviewOperation, review]);
 
   const getReviewAudioUrl = useCallback(async () => {
     if (!review) return null;
@@ -896,7 +928,11 @@ const RecordingOverlay: React.FC = () => {
             <div className="review-text">{review.transcription_text}</div>
           )}
           {!reviewEditorOpen && reviewActionError && (
-            <p className="review-error">{t("overlay.review.actionFailed")}</p>
+            <p className="review-error">
+              {reviewPasteRetry
+                ? t("overlay.review.pasteRetryRequired")
+                : t("overlay.review.actionFailed")}
+            </p>
           )}
           <AudioPlayer
             onLoadRequest={getReviewAudioUrl}
@@ -920,7 +956,7 @@ const RecordingOverlay: React.FC = () => {
                   {t("overlay.review.save")}
                 </button>
               </>
-            ) : (
+            ) : !reviewPasteRetry ? (
               <button
                 className="review-adjust"
                 disabled={reviewControlsInFlight}
@@ -928,23 +964,27 @@ const RecordingOverlay: React.FC = () => {
               >
                 {t("overlay.review.edit")}
               </button>
-            )}
+            ) : null}
             {!reviewEditorOpen && (
               <button
                 className="review-confirm"
                 disabled={reviewControlsInFlight}
                 onClick={() => void confirmReview()}
               >
-                {t("overlay.review.confirmCorrect")}
+                {reviewPasteRetry
+                  ? t("overlay.review.retryPaste")
+                  : t("overlay.review.confirmCorrect")}
               </button>
             )}
-            <button
-              className="review-exclude"
-              disabled={reviewControlsInFlight}
-              onClick={() => void excludeReview()}
-            >
-              {t("overlay.review.exclude")}
-            </button>
+            {!reviewPasteRetry && (
+              <button
+                className="review-exclude"
+                disabled={reviewControlsInFlight}
+                onClick={() => void excludeReview()}
+              >
+                {t("overlay.review.exclude")}
+              </button>
+            )}
           </div>
         </section>
       </div>
